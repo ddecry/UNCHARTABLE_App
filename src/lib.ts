@@ -72,6 +72,7 @@ export type ChartPack = {
   name: string;
   owner?: {
     displayName?: string | null;
+    profileUrl?: string | null;
   } | null;
   updatedAt: string;
 };

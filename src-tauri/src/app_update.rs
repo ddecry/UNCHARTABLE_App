@@ -1,8 +1,10 @@
 //! In-app updater for the portable Windows executable and the Linux AppImage.
 //!
 //! Releases come from GitHub (`ddecry/UNCHARTABLE_App`). The asset for this
-//! platform is downloaded next to the running binary, checked against the
-//! SHA-256 file published in the same release, swapped in place and relaunched.
+//! platform is downloaded to the app's data folder, checked against the SHA-256
+//! file published in the same release, swapped in place and relaunched. The
+//! replaced version never stays next to the app: it is kept with the backups or
+//! removed.
 //! `.deb`/`.rpm` installs are owned by the package manager, so they only get a
 //! notification that opens the release page.
 
@@ -10,12 +12,15 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncWriteExt;
 
 const RELEASES_API: &str = "https://api.github.com/repos/ddecry/UNCHARTABLE_App/releases/latest";
 const RELEASES_PAGE_PREFIX: &str = "https://github.com/ddecry/UNCHARTABLE_App/releases/";
 const MAX_UPDATE_BYTES: u64 = 200 * 1024 * 1024;
+
+static CANCELLED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Deserialize)]
 struct GithubAsset {
@@ -199,12 +204,78 @@ fn previous_binary_path(binary: &Path) -> PathBuf {
     binary.with_file_name(name)
 }
 
-/// Removes the executable left behind by the previous update (Windows cannot
-/// delete a running exe, so it is renamed and cleaned up on the next start).
+/// Downloads and replaced binaries wait here, out of sight.
+fn work_directory() -> PathBuf {
+    crate::local_data_dir().join("Updates")
+}
+
+/// Removes what the previous update left behind. The old process may still be
+/// closing (Windows cannot delete a running exe), so this retries for a while.
 pub fn cleanup_previous_update() {
-    if let Ok(binary) = replaceable_binary() {
-        let _ = std::fs::remove_file(previous_binary_path(&binary));
+    let Ok(binary) = replaceable_binary() else {
+        return;
+    };
+    let previous = previous_binary_path(&binary);
+    let work = work_directory();
+    for _ in 0..20 {
+        let _ = std::fs::remove_file(&previous);
+        let _ = std::fs::remove_dir_all(&work);
+        if !previous.exists() && !work.exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
     }
+}
+
+/// Renames when possible, copies across drives otherwise.
+fn move_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    if std::fs::rename(source, destination).is_ok() {
+        return Ok(());
+    }
+    if let Err(error) = std::fs::copy(source, destination) {
+        let _ = std::fs::remove_file(destination);
+        return Err(error);
+    }
+    let _ = std::fs::remove_file(source);
+    Ok(())
+}
+
+/// Puts `staged` where `binary` is and returns where the old version went.
+fn swap_binary(staged: &Path, binary: &Path) -> Result<PathBuf, String> {
+    let previous = previous_binary_path(binary);
+    let _ = std::fs::remove_file(&previous);
+    // Windows allows renaming (not deleting) a running executable.
+    std::fs::rename(binary, &previous).map_err(|error| {
+        format!(
+            "could not replace the app. Move UNCHARTABLE to a folder you can write to, or update from the release page: {error}"
+        )
+    })?;
+    if let Err(error) = move_file(staged, binary) {
+        let _ = std::fs::rename(&previous, binary);
+        return Err(format!("could not install the update: {error}"));
+    }
+    Ok(previous)
+}
+
+/// Keeps only the version that was just replaced, for example
+/// `Backups/App/UNCHARTABLE-1.0.0.exe`.
+fn keep_previous_version(previous: &Path, binary: &Path, folder: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    for entry in std::fs::read_dir(folder)?.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("UNCHARTABLE-")
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let extension = binary
+        .extension()
+        .map(|value| format!(".{}", value.to_string_lossy()))
+        .unwrap_or_default();
+    let name = format!("UNCHARTABLE-{}{extension}", env!("CARGO_PKG_VERSION"));
+    move_file(previous, &folder.join(name))
 }
 
 fn emit(app: &AppHandle, downloaded_bytes: u64, total_bytes: Option<u64>, stage: &str) {
@@ -218,8 +289,15 @@ fn emit(app: &AppHandle, downloaded_bytes: u64, total_bytes: Option<u64>, stage:
     );
 }
 
+/// Stops a download in progress; the installed version is left untouched.
 #[tauri::command]
-pub async fn install_app_update(app: AppHandle) -> Result<(), String> {
+pub fn cancel_app_update() {
+    CANCELLED.store(true, Ordering::Relaxed);
+}
+
+#[tauri::command]
+pub async fn install_app_update(app: AppHandle, keep_backup: bool) -> Result<(), String> {
+    CANCELLED.store(false, Ordering::Relaxed);
     let release = latest_release().await?;
     let info = describe(&release);
     if !info.available {
@@ -268,13 +346,10 @@ pub async fn install_app_update(app: AppHandle) -> Result<(), String> {
         .ok_or_else(|| "the checksum file does not list this update.".to_string())?;
 
     let binary = replaceable_binary()?;
-    let directory = binary
-        .parent()
-        .ok_or_else(|| "the app folder could not be found.".to_string())?;
-    let staged = directory.join(format!(
-        ".unchartable-update-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let work = work_directory();
+    std::fs::create_dir_all(&work)
+        .map_err(|error| format!("could not prepare the update folder: {error}"))?;
+    let staged = work.join(uuid::Uuid::new_v4().simple().to_string());
 
     emit(&app, 0, Some(asset.size), "downloading");
     let response = client
@@ -285,18 +360,18 @@ pub async fn install_app_update(app: AppHandle) -> Result<(), String> {
         .and_then(reqwest::Response::error_for_status)
         .map_err(|error| format!("could not download the update: {error}"))?;
     let total = response.content_length().or(Some(asset.size));
-    let mut file = tokio::fs::File::create(&staged).await.map_err(|error| {
-        format!(
-            "could not write next to the app ({}). Move UNCHARTABLE to a folder you can write to, or update from the release page: {error}",
-            directory.display()
-        )
-    })?;
+    let mut file = tokio::fs::File::create(&staged)
+        .await
+        .map_err(|error| format!("could not save the update: {error}"))?;
     let mut stream = response.bytes_stream();
     let mut hash = Sha256::new();
     let mut downloaded = 0u64;
     let mut last_emit = 0u64;
     let result: Result<(), String> = async {
         while let Some(chunk) = stream.next().await {
+            if CANCELLED.load(Ordering::Relaxed) {
+                return Err("the update was cancelled.".to_string());
+            }
             let chunk =
                 chunk.map_err(|error| format!("the update download was interrupted: {error}"))?;
             downloaded += chunk.len() as u64;
@@ -335,23 +410,21 @@ pub async fn install_app_update(app: AppHandle) -> Result<(), String> {
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
             .map_err(|error| format!("could not mark the update as executable: {error}"))?;
     }
-    let previous = previous_binary_path(&binary);
-    let _ = std::fs::remove_file(&previous);
-    // Windows allows renaming (not deleting) a running executable.
-    std::fs::rename(&binary, &previous)
-        .map_err(|error| format!("could not replace the running app: {error}"))?;
-    if let Err(error) = std::fs::rename(&staged, &binary) {
-        let _ = std::fs::rename(&previous, &binary);
-        let _ = std::fs::remove_file(&staged);
-        return Err(format!("could not install the update: {error}"));
+    let previous = swap_binary(&staged, &binary)?;
+    let kept = keep_backup
+        && keep_previous_version(&previous, &binary, &crate::backup_root().join("App")).is_ok();
+    if !kept {
+        let _ = std::fs::rename(&previous, work.join("previous"));
     }
-    #[cfg(unix)]
-    let _ = std::fs::remove_file(&previous);
 
     emit(&app, downloaded, total, "restarting");
     let mut command = std::process::Command::new(&binary);
+    // An unchartable:// link that opened the app must survive the restart.
+    command.args(std::env::args_os().skip(1));
     #[cfg(target_os = "linux")]
     crate::linux::clean_appimage_env(&mut command);
+    // Otherwise the new version would see this one running and close itself.
+    tauri_plugin_single_instance::destroy(&app);
     command.spawn().map_err(|error| {
         format!("the update is installed; reopen UNCHARTABLE to finish: {error}")
     })?;
@@ -370,8 +443,49 @@ pub fn open_release_page(app: AppHandle, url: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        GithubAsset, expected_hash, is_newer, is_trusted_download, parse_version, select_asset,
+        GithubAsset, expected_hash, is_newer, is_trusted_download, keep_previous_version,
+        parse_version, select_asset, swap_binary,
     };
+
+    #[test]
+    fn swaps_the_app_and_keeps_only_the_last_version() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let desktop = temporary.path().join("Desktop");
+        let backups = temporary.path().join("Backups");
+        std::fs::create_dir_all(&desktop).expect("desktop");
+        std::fs::create_dir_all(&backups).expect("backups");
+        let binary = desktop.join("UNCHARTABLE.exe");
+        let staged = temporary.path().join("staged");
+        std::fs::write(&binary, b"old").expect("old app");
+        std::fs::write(&staged, b"new").expect("new app");
+        std::fs::write(backups.join("UNCHARTABLE-0.1.0.exe"), b"older").expect("older app");
+
+        let previous = swap_binary(&staged, &binary).expect("swap");
+        keep_previous_version(&previous, &binary, &backups).expect("keep");
+
+        assert_eq!(std::fs::read(&binary).expect("app"), b"new");
+        let names = |folder| -> Vec<_> {
+            std::fs::read_dir(folder)
+                .expect("list")
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .collect()
+        };
+        assert_eq!(names(&desktop), ["UNCHARTABLE.exe"]);
+        assert_eq!(
+            names(&backups),
+            [format!("UNCHARTABLE-{}.exe", env!("CARGO_PKG_VERSION"))]
+        );
+    }
+
+    #[test]
+    fn keeps_the_app_when_the_new_version_is_missing() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let binary = temporary.path().join("UNCHARTABLE.exe");
+        std::fs::write(&binary, b"old").expect("old app");
+        assert!(swap_binary(&temporary.path().join("missing"), &binary).is_err());
+        assert_eq!(std::fs::read(&binary).expect("app"), b"old");
+    }
 
     #[test]
     fn compares_release_versions() {

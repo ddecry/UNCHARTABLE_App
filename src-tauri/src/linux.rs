@@ -1,6 +1,7 @@
 //! Linux-only integration fixes.
 
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Variables the AppImage runtime injects so the bundled WebKit/GTK can load.
@@ -13,6 +14,7 @@ const APPIMAGE_VARIABLES: &[&str] = &[
     "GDK_PIXBUF_MODULEDIR",
     "GIO_MODULE_DIR",
     "GIO_EXTRA_MODULES",
+    "GI_TYPELIB_PATH",
     "GTK_PATH",
     "GTK_EXE_PREFIX",
     "GTK_DATA_PREFIX",
@@ -91,14 +93,36 @@ pub fn clean_appimage_env(command: &mut Command) {
     for variable in APPIMAGE_VARIABLES {
         command.env_remove(variable);
     }
-    // The runtime prepends its own bin dirs to PATH; drop them.
-    if let (Some(path), Some(appdir)) = (std::env::var_os("PATH"), std::env::var_os("APPDIR")) {
-        let appdir = Path::new(&appdir);
-        let cleaned = std::env::split_paths(&path).filter(|entry| !entry.starts_with(appdir));
-        if let Ok(joined) = std::env::join_paths(cleaned) {
-            command.env("PATH", joined);
-        }
+    let Some(appdir) = std::env::var_os("APPDIR").map(PathBuf::from) else {
+        return;
+    };
+    // The runtime prepends its own folders to these lists; drop only those.
+    for variable in ["PATH", "XDG_DATA_DIRS"] {
+        let Some(value) = std::env::var_os(variable) else {
+            continue;
+        };
+        match without_folder(&value, &appdir) {
+            Some(cleaned) => command.env(variable, cleaned),
+            None => command.env_remove(variable),
+        };
     }
+    // The AppImage's folder disappears when the app closes.
+    if std::env::current_dir().is_ok_and(|folder| folder.starts_with(&appdir))
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        command.current_dir(home);
+    }
+}
+
+/// Removes the entries inside `folder` from a colon-separated list of paths.
+fn without_folder(list: &OsStr, folder: &Path) -> Option<OsString> {
+    let kept: Vec<_> = std::env::split_paths(list)
+        .filter(|entry| !entry.as_os_str().is_empty() && !entry.starts_with(folder))
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    std::env::join_paths(kept).ok()
 }
 
 /// Opens a URL or folder with the desktop's handler and a clean environment.
@@ -148,7 +172,20 @@ pub fn webview_overrides(
 
 #[cfg(test)]
 mod tests {
-    use super::webview_overrides;
+    use super::{webview_overrides, without_folder};
+
+    #[test]
+    fn drops_only_the_appimage_folders_from_path_lists() {
+        let clean = |list: &str| {
+            without_folder(list.as_ref(), "/tmp/.mount_app".as_ref())
+                .map(|value| value.into_string().expect("utf-8"))
+        };
+        assert_eq!(
+            clean("/tmp/.mount_app/usr/share/:/usr/share:/var/lib/flatpak/exports/share:"),
+            Some("/usr/share:/var/lib/flatpak/exports/share".to_string())
+        );
+        assert_eq!(clean("/tmp/.mount_app/usr/share"), None);
+    }
 
     #[test]
     fn applies_webkit_workarounds_only_for_nvidia() {

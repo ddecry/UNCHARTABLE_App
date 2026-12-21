@@ -109,10 +109,10 @@ describe("chart archive drag and drop", () => {
     act(() => mocks.dragHandler?.({
       payload: { type: "enter", paths: ["C:\\Downloads\\chart.ZIP"] }
     }));
-    expect(screen.getByText("drop to import charts")).toBeInTheDocument();
+    expect(screen.getByText("Drop to import charts")).toBeInTheDocument();
 
     act(() => mocks.dragHandler?.({ payload: { type: "leave" } }));
-    expect(screen.queryByText("drop to import charts")).not.toBeInTheDocument();
+    expect(screen.queryByText("Drop to import charts")).not.toBeInTheDocument();
   });
 
   it("drops a supported archive into native validation and opens downloads", async () => {
@@ -171,7 +171,7 @@ describe("chart archive drag and drop", () => {
     const settings = await screen.findByRole("button", { name: "Settings" });
     expect(settings).toHaveAttribute("title", "Settings");
     fireEvent.click(settings);
-    expect(screen.getByRole("button", { name: "report bug" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Report bug" })).toBeInTheDocument();
     expect(screen.getByText(`UNCHARTABLE v${appPackage.version}`)).toBeInTheDocument();
   });
 });

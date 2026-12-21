@@ -1,6 +1,8 @@
-import { Check, Download, ExternalLink, Heart, Eye, Pause, Play, PlayCircle, X } from "lucide-react";
+import { Bookmark, BookmarkCheck, Check, Download, ExternalLink, Heart, Eye, Pause, Play, PlayCircle, X } from "lucide-react";
 import { useEffect, useState } from "react";
+import { profileSlug } from "./account";
 import { useCoverSrc } from "./covers";
+import { useDialog } from "./dialog";
 import { t } from "./i18n";
 import {
   difficultyClass,
@@ -19,10 +21,13 @@ type Props = {
   onClose: () => void;
   onInstall: () => void;
   onOpenLink: (url: string) => void;
+  onOpenProfile: (slug: string) => void;
   onPreview: () => void;
   onSearch: (text: string) => void;
+  /** Missing while signed out. */
+  onToggleSaved?: () => void;
   previewing: boolean;
-  siteOrigin: string;
+  saved: boolean;
   siteUrl: string;
 };
 
@@ -34,10 +39,12 @@ export function ChartDetailsPanel({
   onClose,
   onInstall,
   onOpenLink,
+  onOpenProfile,
   onPreview,
   onSearch,
+  onToggleSaved,
   previewing,
-  siteOrigin,
+  saved,
   siteUrl
 }: Props) {
   const [details, setDetails] = useState<ChartDetails | null>(null);
@@ -54,19 +61,12 @@ export function ChartDetailsPanel({
     };
   }, [chart.id, loadDetails]);
 
-  useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [onClose]);
+  const panel = useDialog<HTMLElement>(onClose);
 
   const view: ChartDetails = { ...chart, ...details };
   const charter = view.submitter?.displayName || view.charterName;
   const avatar = safeExternalUrl(view.submitter?.avatarUrl);
-  const profilePath = view.submitter?.profileUrl;
-  const profile = profilePath?.startsWith("/") ? `${siteOrigin}${profilePath}` : null;
+  const profile = profileSlug(view.submitter?.profileUrl);
   const showcase = safeExternalUrl(view.showcaseUrl);
   const published = formatDate(view.approvedAt ?? view.createdAt);
   const updated = formatDate(view.contentUpdatedAt ?? view.updatedAt);
@@ -74,8 +74,8 @@ export function ChartDetailsPanel({
 
   return (
     <div className="details-backdrop" onClick={onClose} role="presentation">
-      <section aria-label={view.title} aria-modal="true" className="details-panel" onClick={(event) => event.stopPropagation()} role="dialog">
-        <header className="details-hero">
+      <section aria-label={view.title} aria-modal="true" className="details-panel" onClick={(event) => event.stopPropagation()} ref={panel} role="dialog" tabIndex={-1}>
+        <div className="details-hero">
           {cover ? <img alt="" aria-hidden="true" className="details-hero-blur" src={cover} /> : null}
           <button aria-label={t("Close")} className="icon-button details-close" onClick={onClose} type="button">
             <X />
@@ -90,7 +90,7 @@ export function ChartDetailsPanel({
               <p className="details-charter">
                 {t("charted by")}
                 {profile ? (
-                  <button className="link-button" onClick={() => onOpenLink(profile)} title={t("Open {name}'s profile", { name: charter })} type="button">
+                  <button className="link-button" onClick={() => onOpenProfile(profile)} title={t("Open {name}'s profile", { name: charter })} type="button">
                     {avatar ? <img alt="" src={avatar} /> : null}
                     <strong>{charter}</strong>
                   </button>
@@ -114,6 +114,11 @@ export function ChartDetailsPanel({
                 <button onClick={onPreview} type="button">
                   {previewing ? <Pause /> : <Play />} {previewing ? t("Pause") : t("Preview")}
                 </button>
+                {onToggleSaved ? (
+                  <button aria-pressed={saved} onClick={onToggleSaved} type="button">
+                    {saved ? <BookmarkCheck /> : <Bookmark />} {saved ? t("Saved chart") : t("Save")}
+                  </button>
+                ) : null}
                 {showcase ? (
                   <button onClick={() => onOpenLink(showcase)} type="button">
                     <PlayCircle /> {t("Showcase")}
@@ -125,7 +130,7 @@ export function ChartDetailsPanel({
               </div>
             </div>
           </div>
-        </header>
+        </div>
 
         <div className="details-body">
           <dl className="details-stats">
@@ -137,14 +142,12 @@ export function ChartDetailsPanel({
             {updated ? <div><dt>{t("Updated")}</dt><dd>{updated}</dd></div> : null}
           </dl>
 
-
           {view.notes?.trim() ? (
             <section className="details-section">
               <h3>{t("Notes from the charter")}</h3>
               <p className="details-notes">{view.notes.trim()}</p>
             </section>
           ) : null}
-
 
           {changes.length ? (
             <section className="details-section">

@@ -37,14 +37,19 @@ instructions.
 
 ## Privacy
 
-UNCHARTABLE does not require an account and does not include analytics or
+UNCHARTABLE works without an account and does not include analytics or
 advertising. It connects to:
 
 - `https://unchartable.site` to load the chart catalog, artwork, previews,
   metadata, and chart archives. Each chart download sends a random installation
   ID, created on first use. It contains no personal information.
 - `https://api.github.com` and `https://github.com` to check for and download app
-  updates. The check on launch can be turned off in Settings.
+  updates. Automatic updates can be turned off in Settings.
+- The site's sign-in service (Supabase) and Discord, only if you choose to sign in.
+  While signed in, installed charts are added to your private saved list on
+  UNCHARTABLE. This can be turned off in Settings. The app never sees your Discord
+  password, and the sign-in is kept in Windows Credential Manager, or on Linux in a
+  file only your user can read.
 
 It opens Steam only when the player explicitly asks it to launch UNBEATABLE.
 
@@ -65,8 +70,10 @@ Compare the download with the SHA-256 checksum published in the same release.
 ## Uninstall
 
 On Windows, delete `UNCHARTABLE.exe`. App data, including
-chart backups and the chart trash, is in `%LOCALAPPDATA%\UNCHARTABLE`,
-`%LOCALAPPDATA%\site.unchartable.desktop` and `%APPDATA%\site.unchartable.desktop`. On Linux, delete the AppImage or remove
+the chart trash, is in `%LOCALAPPDATA%\UNCHARTABLE`,
+`%LOCALAPPDATA%\site.unchartable.desktop` and `%APPDATA%\site.unchartable.desktop`.
+Backups are in `Documents\UNCHARTABLE`. Sign out first to remove the saved
+sign-in. On Linux, delete the AppImage or remove
 the package with your package manager. Installed charts stay in `CustomSongs`.
 
 ## Project

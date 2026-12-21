@@ -1,5 +1,7 @@
+mod account;
 mod app_update;
 mod covers;
+mod credentials;
 #[cfg(target_os = "linux")]
 mod linux;
 mod window_frame;
@@ -466,10 +468,25 @@ fn validate_target_directory(path: &Path) -> Result<(), String> {
 
 fn parse_allowed_external_url(url: &str) -> Result<Url, String> {
     let parsed = Url::parse(url).map_err(|_| "invalid UNCHARTABLE URL.".to_string())?;
-    let is_site = parsed.host_str() == Some("unchartable.site");
+    let host = parsed.host_str().unwrap_or_default();
+    let is_site = host == "unchartable.site";
     let is_bug_report = parsed.host_str() == Some("github.com")
         && parsed.path() == "/ddecry/UNCHARTABLE_App/issues/new";
-    if parsed.scheme() != "https" || (!is_site && !is_bug_report) {
+    // Showcase videos and the links people add to their profiles.
+    let is_social = [
+        "youtube.com",
+        "youtu.be",
+        "twitch.tv",
+        "x.com",
+        "twitter.com",
+        "bsky.app",
+    ]
+    .iter()
+    .any(|site| {
+        host.strip_suffix(site)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    });
+    if parsed.scheme() != "https" || (!is_site && !is_bug_report && !is_social) {
         return Err("this external link is not allowed by UNCHARTABLE.".to_string());
     }
     Ok(parsed)
@@ -758,7 +775,6 @@ fn scan_installed(target: &Path) -> Result<Vec<InstalledChart>, String> {
     Ok(charts)
 }
 
-#[cfg(not(test))]
 fn local_data_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     let root = std::env::var_os("LOCALAPPDATA")
@@ -798,8 +814,70 @@ fn backup_directory(_target: &Path) -> PathBuf {
 
     #[cfg(not(test))]
     {
-        local_data_dir().join("Backups")
+        backup_root().join("Charts")
     }
+}
+
+/// Backups live in `Documents/UNCHARTABLE/Backups`, where people can find them.
+/// If Documents is missing or blocked (for example by Windows' controlled
+/// folder access), they stay in the app's private data folder.
+fn backup_root() -> &'static Path {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        dirs::document_dir()
+            .map(|documents| documents.join("UNCHARTABLE").join("Backups"))
+            .filter(|folder| is_writable_folder(folder))
+            .unwrap_or_else(|| local_data_dir().join("Backups"))
+    })
+}
+
+fn is_writable_folder(folder: &Path) -> bool {
+    let probe = folder.join(format!(".write-test-{}", Uuid::new_v4().simple()));
+    let writable = fs::create_dir_all(folder).is_ok() && fs::write(&probe, b"").is_ok();
+    let _ = fs::remove_file(probe);
+    writable
+}
+
+/// Moves chart backups from an earlier location. Anything that cannot be moved
+/// stays where it is and is tried again on the next start.
+fn migrate_chart_backups(from: &Path, to: &Path) {
+    let Ok(entries) = fs::read_dir(from) else {
+        return;
+    };
+    for source in entries.flatten().map(|entry| entry.path()) {
+        let Some(metadata) = backup_metadata(&source) else {
+            continue;
+        };
+        let moved = fs::create_dir_all(to)
+            .map_err(|error| error.to_string())
+            .and_then(|()| move_directory(&source, &backup_path(to, &metadata)));
+        if let Err(error) = moved {
+            eprintln!("could not move a chart backup: {error}");
+        }
+    }
+}
+
+fn migrate_private_backups() {
+    let charts = backup_root().join("Charts");
+    let private = local_data_dir().join("Backups");
+    migrate_chart_backups(&private, &charts);
+    let private_charts = private.join("Charts");
+    if private_charts != charts {
+        migrate_chart_backups(&private_charts, &charts);
+    }
+}
+
+/// A readable folder for a backup, such as `Artist - Title (2026-12-21 17.53)`.
+fn backup_path(backups: &Path, metadata: &BackupMetadata) -> PathBuf {
+    let saved = chrono::DateTime::parse_from_rfc3339(&metadata.created_at)
+        .map(|date| {
+            date.with_timezone(&chrono::Local)
+                .format(" (%Y-%m-%d %H.%M)")
+                .to_string()
+        })
+        .unwrap_or_default();
+    let name = format!("{}{saved}", sanitize_folder_name(&metadata.folder_name));
+    unique_install_path(backups, &name)
 }
 
 fn history_path(_target: &Path) -> PathBuf {
@@ -1328,19 +1406,9 @@ fn finalize_install(
             .parent()
             .ok_or_else(|| "the chart destination has no parent folder.".to_string())?;
         let backups = prepare_backup_directory(target)?;
-        let backup_id = Uuid::new_v4().to_string();
-        let backup_destination = backups.join(&backup_id);
-        if let Err(error) = move_directory(&backup, &backup_destination) {
-            // The new version is installed; never leave the old copy inside
-            // CustomSongs, where the game would list it as a duplicate.
-            eprintln!("chart installed, but its backup could not be saved: {error}");
-            let _ = fs::remove_dir_all(&backup);
-            let _ = fs::remove_dir_all(&backup_destination);
-            return Ok(());
-        }
-        let previous = read_install_metadata(&backup_destination);
+        let previous = read_install_metadata(&backup);
         let backup_metadata = BackupMetadata {
-            backup_id,
+            backup_id: Uuid::new_v4().to_string(),
             chart_id: metadata.chart_id.clone(),
             created_at: chrono::Utc::now().to_rfc3339(),
             folder_name: destination
@@ -1353,6 +1421,16 @@ fn finalize_install(
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| metadata.title.clone()),
         };
+        let backup_destination = backup_path(&backups, &backup_metadata);
+        if let Err(error) = move_directory(&backup, &backup_destination) {
+            // The new version is installed; never leave the old copy inside
+            // CustomSongs, where the game would list it as a duplicate.
+            eprintln!("chart installed, but its backup could not be saved: {error}");
+            if backup.exists() && move_to_trash(target, &backup).is_err() {
+                let _ = fs::remove_dir_all(&backup);
+            }
+            return Ok(());
+        }
         let body = serde_json::to_vec_pretty(&backup_metadata)
             .map_err(|error| format!("could not create backup metadata: {error}"))?;
         fs::write(backup_destination.join(".unchartable-backup.json"), body)
@@ -1844,6 +1922,18 @@ fn empty_chart_trash(path: String) -> Result<usize, String> {
     Ok(removed)
 }
 
+#[tauri::command]
+fn backup_location() -> String {
+    backup_root().to_string_lossy().to_string()
+}
+
+#[tauri::command]
+fn open_backup_folder(app: AppHandle) -> Result<(), String> {
+    fs::create_dir_all(backup_root())
+        .map_err(|error| format!("could not create the backup folder: {error}"))?;
+    open_path(&app, &backup_root().to_string_lossy())
+}
+
 #[tauri::command(async)]
 fn list_chart_backups(path: String) -> Result<Vec<BackupItem>, String> {
     let target = PathBuf::from(path);
@@ -1892,13 +1982,9 @@ fn restore_chart_backup(path: String, backup_id: String) -> Result<String, Strin
         .unwrap_or_else(|| unique_install_path(&target, &metadata.folder_name));
 
     if let Some(current_path) = current {
-        let replacement_id = Uuid::new_v4().to_string();
-        let replacement = backups.join(&replacement_id);
-        move_directory(&current_path, &replacement)
-            .map_err(|error| format!("could not preserve the current chart version: {error}"))?;
-        let current_metadata = read_install_metadata(&replacement);
-        let body = serde_json::to_vec_pretty(&BackupMetadata {
-            backup_id: replacement_id,
+        let current_metadata = read_install_metadata(&current_path);
+        let replacement_metadata = BackupMetadata {
+            backup_id: Uuid::new_v4().to_string(),
             chart_id: metadata.chart_id.clone(),
             created_at: chrono::Utc::now().to_rfc3339(),
             folder_name: metadata.folder_name.clone(),
@@ -1906,8 +1992,12 @@ fn restore_chart_backup(path: String, backup_id: String) -> Result<String, Strin
                 .map(|value| value.title)
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| metadata.title.clone()),
-        })
-        .map_err(|error| format!("could not create replacement backup metadata: {error}"))?;
+        };
+        let replacement = backup_path(&backups, &replacement_metadata);
+        move_directory(&current_path, &replacement)
+            .map_err(|error| format!("could not preserve the current chart version: {error}"))?;
+        let body = serde_json::to_vec_pretty(&replacement_metadata)
+            .map_err(|error| format!("could not create replacement backup metadata: {error}"))?;
         fs::write(replacement.join(".unchartable-backup.json"), body)
             .map_err(|error| format!("could not preserve the current chart version: {error}"))?;
     }
@@ -2192,10 +2282,8 @@ fn chart_matches_identity_with(
     }
 
     let mut site_charters = HashSet::new();
-    for field in ["charterName"] {
-        if let Some(value) = chart.get(field).and_then(serde_json::Value::as_str) {
-            site_charters.insert(normalized_match_value(value));
-        }
+    if let Some(value) = chart.get("charterName").and_then(serde_json::Value::as_str) {
+        site_charters.insert(normalized_match_value(value));
     }
     if let Some(submitter) = chart.get("submitter") {
         for field in ["displayName", "discordUsername"] {
@@ -2886,11 +2974,10 @@ pub fn run() {
         linux::prefer_system_wayland_client();
         linux::configure_webview();
     }
-    app_update::cleanup_previous_update();
-
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(InstallRuntime::default())
+        .manage(account::AccountRuntime::default())
         .manage(std::sync::Arc::new(covers::CoverCache::default()))
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(window) = app.get_webview_window("main") {
@@ -2902,8 +2989,10 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            migrate_private_backups();
             let handle = app.handle().clone();
             std::thread::spawn(move || covers::prune_old_covers(&handle));
+            std::thread::spawn(app_update::cleanup_previous_update);
             if let Some(window) = app.get_webview_window("main") {
                 window_frame::style_system_border(&window);
             }
@@ -2970,11 +3059,22 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            account::account_cancel_sign_in,
+            account::account_profile,
+            account::account_sign_in,
+            account::account_sign_out,
+            account::fetch_profile,
+            account::follow_profile,
+            account::list_saved_charts,
+            account::save_chart,
+            account::save_charts,
             adopt_manual_chart,
+            app_update::cancel_app_update,
             app_update::check_app_update,
             app_update::install_app_update,
             app_update::open_release_page,
             covers::chart_cover,
+            backup_location,
             cancel_install,
             check_installed_updates,
             fetch_charts,
@@ -2997,6 +3097,7 @@ pub fn run() {
             list_installed_charts,
             list_operation_history,
             list_trashed_charts,
+            open_backup_folder,
             open_custom_songs_folder,
             open_external_url,
             repair_library,
@@ -3021,10 +3122,10 @@ mod tests {
         inspect_chart_archive, inspect_chart_structure, inspect_manual_chart_identity,
         install_folder_name, is_nested_archive, is_repairable_temporary_item,
         linux_custom_songs_candidates, list_chart_backups, list_operation_history,
-        list_trashed_charts, migrate_legacy_trash, new_install_path, parse_allowed_external_url,
-        proton_custom_songs_path, repair_library, restore_chart_backup, restore_trashed_chart,
-        sanitize_folder_name, scan_installed, set_all_chart_updates, trash_installed_chart,
-        unique_manual_match, validate_local_archive,
+        list_trashed_charts, migrate_chart_backups, migrate_legacy_trash, new_install_path,
+        parse_allowed_external_url, proton_custom_songs_path, repair_library, restore_chart_backup,
+        restore_trashed_chart, sanitize_folder_name, scan_installed, set_all_chart_updates,
+        trash_installed_chart, unique_manual_match, validate_local_archive,
     };
 
     #[test]
@@ -3753,10 +3854,13 @@ mod tests {
         assert_eq!(backups.len(), 1);
         let saved = &backups[0];
         assert!(
-            backup_directory(temporary.path())
-                .join(&saved.backup_id)
-                .join("old.txt")
-                .is_file()
+            std::fs::read_dir(backup_directory(temporary.path()))
+                .expect("list backups")
+                .flatten()
+                .any(|entry| {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    name.starts_with("Installed Song (") && entry.path().join("old.txt").is_file()
+                })
         );
 
         restore_chart_backup(
@@ -3766,6 +3870,37 @@ mod tests {
         .expect("restore previous version");
         assert!(destination.join("old.txt").is_file());
         assert!(!destination.join("chart.txt").exists());
+    }
+
+    #[test]
+    fn moves_old_backups_to_a_readable_folder() {
+        let temporary = tempdir().expect("temporary directory");
+        let private = temporary.path().join("private");
+        let documents = temporary.path().join("Documents");
+        let saved = private.join("503c0c85-d4b6-4366-b18b-bbcc6fb44f63");
+        std::fs::create_dir_all(&saved).expect("old backup");
+        std::fs::write(saved.join("chart.txt"), b"chart").expect("chart");
+        std::fs::write(
+            saved.join(".unchartable-backup.json"),
+            r#"{"backupId":"503c0c85-d4b6-4366-b18b-bbcc6fb44f63","chartId":"a","createdAt":"2026-07-23T13:00:00Z","folderName":"Artist - Song","title":"Song"}"#,
+        )
+        .expect("metadata");
+        std::fs::create_dir_all(private.join("someone else's folder")).expect("other folder");
+
+        migrate_chart_backups(&private, &documents);
+        migrate_chart_backups(&private, &documents);
+
+        let moved: Vec<_> = std::fs::read_dir(&documents)
+            .expect("list backups")
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(moved.len(), 1);
+        let name = moved[0].file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("Artist - Song (2026-07-2"), "{name}");
+        assert!(moved[0].join("chart.txt").is_file());
+        assert!(!saved.exists());
+        assert!(private.join("someone else's folder").is_dir());
     }
 
     #[test]

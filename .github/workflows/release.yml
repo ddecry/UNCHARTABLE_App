@@ -94,7 +94,9 @@ jobs:
         run: |
           bash scripts/build-release-notes.sh "${{ github.ref_name }}" release "${{ github.repository }}" > release-notes.md
 
+          # Published by hand once the final files pass an antivirus scan.
           gh release create "${{ github.ref_name }}" \
+            --draft \
             --title "UNCHARTABLE ${{ github.ref_name }}" \
             --notes-file release-notes.md \
             release/*

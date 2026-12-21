@@ -78,7 +78,10 @@ fn make_thumbnail(bytes: &[u8], destination: &Path) -> Result<(), String> {
 
 async fn download_cover(chart_id: &str, destination: &Path) -> Result<(), String> {
     let response = crate::http_client()?
-        .get(format!("{}/api/charts/{chart_id}/cover?size=thumb", crate::API_ORIGIN))
+        .get(format!(
+            "{}/api/charts/{chart_id}/cover?size=thumb",
+            crate::API_ORIGIN
+        ))
         .timeout(std::time::Duration::from_secs(45))
         .send()
         .await

@@ -97,7 +97,10 @@ fn select_asset<'a>(assets: &'a [GithubAsset], kind: &str) -> Option<&'a GithubA
         let name = asset.name.to_ascii_lowercase();
         match kind {
             "portable" => name.ends_with(".exe"),
-            "appimage" => name.ends_with(".appimage") && name.contains("amd64") == cfg!(target_arch = "x86_64"),
+            "appimage" => {
+                name.ends_with(".appimage")
+                    && name.contains("amd64") == cfg!(target_arch = "x86_64")
+            }
             _ => false,
         }
     })
@@ -128,7 +131,9 @@ fn is_trusted_download(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|parsed| {
         parsed.scheme() == "https"
             && parsed.host_str() == Some("github.com")
-            && parsed.path().starts_with("/ddecry/UNCHARTABLE_App/releases/download/")
+            && parsed
+                .path()
+                .starts_with("/ddecry/UNCHARTABLE_App/releases/download/")
     })
 }
 
@@ -159,7 +164,10 @@ fn describe(release: &GithubRelease) -> AppUpdateInfo {
         current_version: current.to_string(),
         latest_version: release.tag_name.trim_start_matches('v').to_string(),
         available: is_newer(&release.tag_name, current),
-        title: release.name.clone().unwrap_or_else(|| release.tag_name.clone()),
+        title: release
+            .name
+            .clone()
+            .unwrap_or_else(|| release.tag_name.clone()),
         notes: release.body.clone().unwrap_or_default(),
         published_at: release.published_at.clone(),
         release_url: release.html_url.clone(),
@@ -178,9 +186,10 @@ pub async fn check_app_update() -> Result<AppUpdateInfo, String> {
 /// extracted runtime), the running executable elsewhere.
 fn replaceable_binary() -> Result<PathBuf, String> {
     if cfg!(target_os = "linux")
-        && let Some(path) = std::env::var_os("APPIMAGE") {
-            return Ok(PathBuf::from(path));
-        }
+        && let Some(path) = std::env::var_os("APPIMAGE")
+    {
+        return Ok(PathBuf::from(path));
+    }
     std::env::current_exe().map_err(|error| format!("could not locate the running app: {error}"))
 }
 
@@ -229,9 +238,14 @@ pub async fn install_app_update(app: AppHandle) -> Result<(), String> {
         .or_else(|| {
             release.assets.iter().find(|candidate| {
                 candidate.name.ends_with(".sha256")
-                    && candidate.name.to_ascii_lowercase().contains(
-                        if cfg!(target_os = "linux") { "linux" } else { "windows" },
-                    )
+                    && candidate
+                        .name
+                        .to_ascii_lowercase()
+                        .contains(if cfg!(target_os = "linux") {
+                            "linux"
+                        } else {
+                            "windows"
+                        })
             })
         })
         .ok_or_else(|| "the release has no checksum for this platform.".to_string())?;
@@ -257,7 +271,10 @@ pub async fn install_app_update(app: AppHandle) -> Result<(), String> {
     let directory = binary
         .parent()
         .ok_or_else(|| "the app folder could not be found.".to_string())?;
-    let staged = directory.join(format!(".unchartable-update-{}", uuid::Uuid::new_v4().simple()));
+    let staged = directory.join(format!(
+        ".unchartable-update-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
 
     emit(&app, 0, Some(asset.size), "downloading");
     let response = client
@@ -280,7 +297,8 @@ pub async fn install_app_update(app: AppHandle) -> Result<(), String> {
     let mut last_emit = 0u64;
     let result: Result<(), String> = async {
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|error| format!("the update download was interrupted: {error}"))?;
+            let chunk =
+                chunk.map_err(|error| format!("the update download was interrupted: {error}"))?;
             downloaded += chunk.len() as u64;
             if downloaded > MAX_UPDATE_BYTES {
                 return Err("the update is larger than expected.".to_string());
@@ -294,7 +312,9 @@ pub async fn install_app_update(app: AppHandle) -> Result<(), String> {
                 emit(&app, downloaded, total, "downloading");
             }
         }
-        file.flush().await.map_err(|error| format!("could not save the update: {error}"))?;
+        file.flush()
+            .await
+            .map_err(|error| format!("could not save the update: {error}"))?;
         Ok(())
     }
     .await;
@@ -332,9 +352,9 @@ pub async fn install_app_update(app: AppHandle) -> Result<(), String> {
     let mut command = std::process::Command::new(&binary);
     #[cfg(target_os = "linux")]
     crate::linux::clean_appimage_env(&mut command);
-    command
-        .spawn()
-        .map_err(|error| format!("the update is installed; reopen UNCHARTABLE to finish: {error}"))?;
+    command.spawn().map_err(|error| {
+        format!("the update is installed; reopen UNCHARTABLE to finish: {error}")
+    })?;
     app.exit(0);
     Ok(())
 }
@@ -364,9 +384,18 @@ mod tests {
     #[test]
     fn reads_sha256sum_files() {
         let hash = "a".repeat(64);
-        let file = format!("{hash}  UNCHARTABLE_0.3.0_amd64.AppImage\n{}  other.deb\n", "b".repeat(64));
-        assert_eq!(expected_hash(&file, "UNCHARTABLE_0.3.0_amd64.AppImage"), Some(hash.clone()));
-        assert_eq!(expected_hash(&format!("{hash}\n"), "anything.exe"), Some(hash));
+        let file = format!(
+            "{hash}  UNCHARTABLE_0.3.0_amd64.AppImage\n{}  other.deb\n",
+            "b".repeat(64)
+        );
+        assert_eq!(
+            expected_hash(&file, "UNCHARTABLE_0.3.0_amd64.AppImage"),
+            Some(hash.clone())
+        );
+        assert_eq!(
+            expected_hash(&format!("{hash}\n"), "anything.exe"),
+            Some(hash)
+        );
         assert_eq!(expected_hash("nothing", "x"), None);
     }
 
@@ -375,7 +404,11 @@ mod tests {
         assert!(is_trusted_download(
             "https://github.com/ddecry/UNCHARTABLE_App/releases/download/v0.3.0/UNCHARTABLE-v0.3.0.exe"
         ));
-        assert!(!is_trusted_download("https://github.com/someone/else/releases/download/v1/x.exe"));
-        assert!(!is_trusted_download("http://github.com/ddecry/UNCHARTABLE_App/releases/download/v1/x.exe"));
+        assert!(!is_trusted_download(
+            "https://github.com/someone/else/releases/download/v1/x.exe"
+        ));
+        assert!(!is_trusted_download(
+            "http://github.com/ddecry/UNCHARTABLE_App/releases/download/v1/x.exe"
+        ));
     }
 }

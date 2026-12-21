@@ -123,11 +123,9 @@ pub fn configure_webview() {
     let uses_nvidia = Path::new("/proc/driver/nvidia/version").exists()
         || std::env::var("__GLX_VENDOR_LIBRARY_NAME")
             .is_ok_and(|value| value.eq_ignore_ascii_case("nvidia"));
-    for (name, value) in webview_overrides(
-        uses_wayland,
-        uses_nvidia,
-        |name| std::env::var_os(name).is_some(),
-    ) {
+    for (name, value) in webview_overrides(uses_wayland, uses_nvidia, |name| {
+        std::env::var_os(name).is_some()
+    }) {
         // SAFETY: called first thing in `run`, before any other thread exists.
         unsafe { std::env::set_var(name, value) };
     }

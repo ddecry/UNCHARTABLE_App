@@ -1,8 +1,8 @@
 mod app_update;
 mod covers;
-mod window_frame;
 #[cfg(target_os = "linux")]
 mod linux;
+mod window_frame;
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -890,8 +890,9 @@ fn migrate_legacy_trash(legacy: &Path, trash: &Path) -> Result<(), String> {
                 destination.display()
             ));
         }
-        move_directory(&source, &destination)
-            .map_err(|error| format!("could not move the old trash outside CustomSongs: {error}"))?;
+        move_directory(&source, &destination).map_err(|error| {
+            format!("could not move the old trash outside CustomSongs: {error}")
+        })?;
     }
     fs::remove_dir(legacy)
         .map_err(|error| format!("could not remove the old CustomSongs trash folder: {error}"))
@@ -959,9 +960,10 @@ fn install_folder_name(
     _charter: &str,
 ) -> String {
     if source_path != staging_path
-        && let Some(existing_name) = source_path.file_name().and_then(|name| name.to_str()) {
-            return sanitize_folder_name(existing_name);
-        }
+        && let Some(existing_name) = source_path.file_name().and_then(|name| name.to_str())
+    {
+        return sanitize_folder_name(existing_name);
+    }
     generated_install_folder_name(title)
 }
 
@@ -1511,7 +1513,9 @@ fn import_chart_archive(
 /// several times.
 fn is_legacy_backup_folder(name: &str) -> bool {
     name.rsplit_once(".unchartable-backup-")
-        .is_some_and(|(_, id)| !id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+        .is_some_and(|(_, id)| {
+            !id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+        })
 }
 
 /// Moves leftover backup folders from CustomSongs into the restorable trash.
@@ -2047,13 +2051,17 @@ fn looks_like_copy(folder_name: &str) -> bool {
         return true;
     }
     // "Song - Copy", "Song copy 3", "Song - Cópia"
-    let without_number = name.trim_end_matches(|character: char| character.is_ascii_digit() || character == ' ');
+    let without_number =
+        name.trim_end_matches(|character: char| character.is_ascii_digit() || character == ' ');
     ["copy", "cópia", "copia", "kopie", "copie"]
         .iter()
         .any(|word| without_number.ends_with(word))
 }
 
-fn duplicate_groups(charts: Vec<InstalledChart>, fingerprints: &[Option<String>]) -> Vec<DuplicateGroup> {
+fn duplicate_groups(
+    charts: Vec<InstalledChart>,
+    fingerprints: &[Option<String>],
+) -> Vec<DuplicateGroup> {
     use std::collections::HashMap;
     let mut grouped: HashMap<&str, Vec<usize>> = HashMap::new();
     for (index, fingerprint) in fingerprints.iter().enumerate() {
@@ -2219,7 +2227,10 @@ fn unique_manual_match(
 ) -> Option<serde_json::Value> {
     // Exact title/artist first; only when nothing matches exactly fall back to
     // the looser comparison. Either way the match must be unambiguous.
-    for normalize in [normalized_match_value as fn(&str) -> String, loose_match_value] {
+    for normalize in [
+        normalized_match_value as fn(&str) -> String,
+        loose_match_value,
+    ] {
         let mut matching = candidates
             .iter()
             .filter(|chart| chart_matches_identity_with(chart, identity, normalize));
@@ -2243,33 +2254,31 @@ async fn find_manual_chart_matches(path: String) -> Result<Vec<ManualChartMatch>
         .filter_map(|item| Some((item.path, item.manual_identity?)));
 
     Ok(
-        futures_util::stream::iter(candidates.map(|(installed_path, identity)| {
-            async move {
-                let mut url = Url::parse(&format!("{API_ORIGIN}/api/charts")).ok()?;
-                url.query_pairs_mut()
-                    .append_pair("page", "0")
-                    .append_pair("pageSize", "100")
-                    .append_pair("q", &format!("{} {}", identity.title, identity.artist));
-                let response = client
-                    .get(url)
-                    .timeout(std::time::Duration::from_secs(20))
-                    .send()
-                    .await
-                    .ok()?;
-                if !response.status().is_success() {
-                    return None;
-                }
-                let body = response.json::<serde_json::Value>().await.ok()?;
-                let candidates = body
-                    .get("charts")
-                    .and_then(serde_json::Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                unique_manual_match(candidates, &identity).map(|chart| ManualChartMatch {
-                    installed_path,
-                    chart,
-                })
+        futures_util::stream::iter(candidates.map(|(installed_path, identity)| async move {
+            let mut url = Url::parse(&format!("{API_ORIGIN}/api/charts")).ok()?;
+            url.query_pairs_mut()
+                .append_pair("page", "0")
+                .append_pair("pageSize", "100")
+                .append_pair("q", &format!("{} {}", identity.title, identity.artist));
+            let response = client
+                .get(url)
+                .timeout(std::time::Duration::from_secs(20))
+                .send()
+                .await
+                .ok()?;
+            if !response.status().is_success() {
+                return None;
             }
+            let body = response.json::<serde_json::Value>().await.ok()?;
+            let candidates = body
+                .get("charts")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            unique_manual_match(candidates, &identity).map(|chart| ManualChartMatch {
+                installed_path,
+                chart,
+            })
         }))
         .buffer_unordered(6)
         .filter_map(async move |item| item)
@@ -2443,8 +2452,7 @@ async fn check_installed_updates(path: String) -> Result<Vec<UpdateCandidate>, S
                 .or_else(|| chart.get("updatedAt").and_then(serde_json::Value::as_str))
                 .unwrap_or_default()
                 .to_string();
-            if latest_version.is_empty() || installed_version.as_deref() == Some(&latest_version)
-            {
+            if latest_version.is_empty() || installed_version.as_deref() == Some(&latest_version) {
                 return None;
             }
             Some(UpdateCandidate {
@@ -2852,17 +2860,27 @@ mod tests {
         linux_custom_songs_candidates, list_chart_backups, list_operation_history,
         list_trashed_charts, migrate_legacy_trash, new_install_path, parse_allowed_external_url,
         proton_custom_songs_path, repair_library, restore_chart_backup, restore_trashed_chart,
-        sanitize_folder_name, scan_installed, set_all_chart_updates,
-        trash_installed_chart, unique_manual_match, validate_local_archive,
+        sanitize_folder_name, scan_installed, set_all_chart_updates, trash_installed_chart,
+        unique_manual_match, validate_local_archive,
     };
 
     #[test]
     fn recognizes_copied_folder_names() {
         use super::looks_like_copy;
-        for name in ["Drifting - Copy", "HITO MANIA - Cópia", "Song (2)", "Song copy 3"] {
+        for name in [
+            "Drifting - Copy",
+            "HITO MANIA - Cópia",
+            "Song (2)",
+            "Song copy 3",
+        ] {
             assert!(looks_like_copy(name), "{name}");
         }
-        for name in ["Drifting", "Copycat", "Song (feat. Someone)", "Copy Machine Song"] {
+        for name in [
+            "Drifting",
+            "Copycat",
+            "Song (feat. Someone)",
+            "Copy Machine Song",
+        ] {
             assert!(!looks_like_copy(name), "{name}");
         }
     }
@@ -2870,7 +2888,10 @@ mod tests {
     #[test]
     fn loose_matching_ignores_featuring_and_bracketed_suffixes() {
         use super::loose_match_value;
-        assert_eq!(loose_match_value("Song (feat. Someone)"), loose_match_value("song"));
+        assert_eq!(
+            loose_match_value("Song (feat. Someone)"),
+            loose_match_value("song")
+        );
         assert_eq!(loose_match_value("Song [Extended Mix]"), "song");
         assert_eq!(loose_match_value("Artist ft. Guest"), "artist");
         assert_eq!(loose_match_value("(only brackets)"), "onlybrackets");
@@ -2900,7 +2921,12 @@ mod tests {
                 .expect("metadata");
             }
         };
-        write_chart("Managed", "1 2 3", b"audio", Some("00000000-0000-4000-8000-000000000001"));
+        write_chart(
+            "Managed",
+            "1 2 3",
+            b"audio",
+            Some("00000000-0000-4000-8000-000000000001"),
+        );
         write_chart("Manual copy", "1 2 3", b"audio", None);
         // Same song and charter, but edited notes or different audio: another version.
         write_chart("Edited notes", "1 2 4", b"audio", None);
@@ -3818,11 +3844,12 @@ pub fn run() {
                         button_state: MouseButtonState::Up,
                         ..
                     } = event
-                        && let Some(window) = tray.app_handle().get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.unminimize();
-                            let _ = window.set_focus();
-                        }
+                        && let Some(window) = tray.app_handle().get_webview_window("main")
+                    {
+                        let _ = window.show();
+                        let _ = window.unminimize();
+                        let _ = window.set_focus();
+                    }
                 })
                 .build(app)?;
             Ok(())

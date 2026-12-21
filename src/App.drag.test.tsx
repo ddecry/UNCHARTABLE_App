@@ -2,6 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
+import appPackage from "../package.json";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -65,6 +66,9 @@ describe("chart archive drag and drop", () => {
     });
     localStorage.clear();
     localStorage.setItem("unchartable:custom-songs", appState.customSongsPath);
+    // The release notes dialog is covered on its own; keep it out of these flows.
+    localStorage.setItem("unchartable:whats-new-seen", appPackage.version);
+    localStorage.setItem("unchartable:language", "en");
     mocks.dragHandler = null;
     mocks.invoke.mockImplementation(async (command: string, args?: { archivePath?: string }) => {
       if (command === "get_app_state" || command === "validate_custom_songs_path") return appState;
@@ -124,7 +128,7 @@ describe("chart archive drag and drop", () => {
       targetDirectory: "C:\\CustomSongs"
     }));
     expect(await screen.findByText("Dropped Chart")).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "your charts" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Library" })).toBeInTheDocument();
   });
 
   it("accepts RAR archives for native validation", async () => {
@@ -164,10 +168,10 @@ describe("chart archive drag and drop", () => {
 
   it("keeps settings navigation labelled and exposes bug reporting", async () => {
     render(<App />);
-    const settings = await screen.findByRole("button", { name: "settings" });
-    expect(settings).toHaveAttribute("title", "settings");
+    const settings = await screen.findByRole("button", { name: "Settings" });
+    expect(settings).toHaveAttribute("title", "Settings");
     fireEvent.click(settings);
     expect(screen.getByRole("button", { name: "report bug" })).toBeInTheDocument();
-    expect(screen.getByText("UNCHARTABLE v0.2.0")).toBeInTheDocument();
+    expect(screen.getByText(`UNCHARTABLE v${appPackage.version}`)).toBeInTheDocument();
   });
 });

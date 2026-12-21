@@ -41,3 +41,4 @@ src-tauri/icons/ios/
 
 # Direnv
 /.direnv/
+test-build/

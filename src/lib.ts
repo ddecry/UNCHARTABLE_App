@@ -1,3 +1,4 @@
+import { getLanguage } from "./i18n";
 export const API_ORIGIN = "https://unchartable.site";
 export const BUG_REPORT_ORIGIN = "https://github.com/ddecry/UNCHARTABLE_App/issues/new";
 
@@ -50,6 +51,7 @@ export type Chart = {
   submitter?: {
     displayName?: string | null;
     discordUsername?: string | null;
+    profileUrl?: string | null;
   } | null;
   title: string;
   contentUpdatedAt?: string | null;
@@ -266,4 +268,92 @@ export function formatBytes(bytes: number) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+export type AppUpdateInfo = {
+  available: boolean;
+  assetName: string | null;
+  assetSize: number | null;
+  currentVersion: string;
+  installKind: "portable" | "appimage" | "manual";
+  latestVersion: string;
+  notes: string;
+  publishedAt: string | null;
+  releaseUrl: string;
+  title: string;
+};
+
+export type AppUpdateProgress = {
+  downloadedBytes: number;
+  stage: "downloading" | "installing" | "restarting";
+  totalBytes: number | null;
+};
+
+export type DuplicateMember = {
+  artist: string | null;
+  charter: string | null;
+  folderName: string;
+  installedAt: string | null;
+  keep: boolean;
+  managed: boolean;
+  path: string;
+  playable: boolean;
+  sizeBytes: number;
+  title: string;
+};
+
+export type DuplicateGroup = {
+  members: DuplicateMember[];
+  reason: "same-chart-id" | "identical-files" | "same-song";
+  reclaimableBytes: number;
+  title: string;
+};
+
+export function duplicateReasonLabel(reason: DuplicateGroup["reason"]) {
+  if (reason === "same-chart-id") return "same UNCHARTABLE chart installed twice";
+  if (reason === "identical-files") return "identical chart files";
+  return "same song and charter";
+}
+
+export type ChartDetails = Omit<Chart, "submitter"> & {
+  approvedAt?: string | null;
+  artistApprovalStatus?: string | null;
+  changeLogs?: { createdAt?: string; message?: string; summary?: string; version?: string }[];
+  contributors?: { displayName?: string | null; username?: string | null; role?: string | null }[];
+  createdAt?: string;
+  likeCount?: number;
+  notes?: string | null;
+  showcaseUrl?: string | null;
+  submitter?: (NonNullable<Chart["submitter"]> & { avatarUrl?: string | null; profileUrl?: string | null }) | null;
+  viewCount?: number;
+};
+
+/** The locale for dates and numbers: follows the app's language, not the system's. */
+export function appLocale() {
+  return getLanguage() === "pt" ? "pt-BR" : "en-US";
+}
+
+/** Formats a timestamp in the app's language, with or without the time. */
+export function formatTimestamp(value: string | number | Date, withTime = false) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return withTime ? date.toLocaleString(appLocale(), { dateStyle: "short", timeStyle: "short" }) : date.toLocaleDateString(appLocale());
+}
+
+export function formatDate(value: string | null | undefined) {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toLocaleDateString(appLocale(), { dateStyle: "medium" });
+}
+
+/** Accepts only https links, so text from the site can never open a local file or script URL. */
+export function safeExternalUrl(value: string | null | undefined) {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" ? url.toString() : null;
+  } catch {
+    return null;
+  }
 }

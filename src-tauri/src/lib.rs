@@ -1,3 +1,9 @@
+mod app_update;
+mod covers;
+mod window_frame;
+#[cfg(target_os = "linux")]
+mod linux;
+
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,6 +29,104 @@ const API_ORIGIN: &str = "https://unchartable.site";
 const MAX_ARCHIVE_BYTES: u64 = 250 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_ARCHIVE_FILES: usize = 10_000;
+const API_REQUEST_ATTEMPTS: usize = 3;
+
+/// One connection pool for every API call: reuses TLS sessions and keep-alive
+/// connections instead of building a new client (and handshake) per request.
+fn http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(12))
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
+        .redirect(reqwest::redirect::Policy::limited(6))
+        .user_agent(format!(
+            "UNCHARTABLE-App/{} (+https://unchartable.site)",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .build()
+        .map_err(|error| format!("could not prepare the network request: {error}"))?;
+    Ok(CLIENT.get_or_init(|| client))
+}
+
+fn describe_network_error(error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        "the connection timed out".to_string()
+    } else if error.is_connect() {
+        "the app could not establish a secure connection".to_string()
+    } else if error.is_decode() {
+        "UNCHARTABLE returned data the app could not read".to_string()
+    } else {
+        error.to_string()
+    }
+}
+
+async fn fetch_api_json(
+    url: Url,
+    resource: &str,
+    timeout_seconds: u64,
+) -> Result<serde_json::Value, String> {
+    let client = http_client()?;
+    let mut last_error = String::new();
+    for attempt in 1..=API_REQUEST_ATTEMPTS {
+        match client
+            .get(url.clone())
+            .timeout(std::time::Duration::from_secs(timeout_seconds))
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => {
+                return response
+                    .json::<serde_json::Value>()
+                    .await
+                    .map_err(|error| format!("could not read the {resource}: {error}"));
+            }
+            Ok(response) => {
+                let status = response.status();
+                last_error = format!("UNCHARTABLE returned HTTP {status}");
+                if !status.is_server_error() && status.as_u16() != 429 {
+                    break;
+                }
+            }
+            Err(error) => {
+                last_error = describe_network_error(&error);
+            }
+        }
+
+        if attempt < API_REQUEST_ATTEMPTS {
+            tokio::time::sleep(std::time::Duration::from_millis(350 * attempt as u64)).await;
+        }
+    }
+
+    Err(format!(
+        "{last_error}. Check your connection, proxy, firewall, or antivirus and try again."
+    ))
+}
+
+/// Opens a URL with the system handler. Inside a Linux AppImage this goes
+/// through `xdg-open` with the AppImage's library paths removed, otherwise the
+/// browser or Steam inherit them and fail to start.
+fn open_url(app: &AppHandle, url: &str) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if linux::running_as_appimage() {
+        return linux::xdg_open(url);
+    }
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|error| error.to_string())
+}
+
+fn open_path(app: &AppHandle, path: &str) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if linux::running_as_appimage() {
+        return linux::xdg_open(path);
+    }
+    app.opener()
+        .open_path(path, None::<&str>)
+        .map_err(|error| error.to_string())
+}
 
 #[derive(Default)]
 struct InstallRuntime {
@@ -371,6 +475,62 @@ fn parse_allowed_external_url(url: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
+fn copy_directory(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::create_dir_all(destination)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let target = destination.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_directory(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// `rename` when possible; across filesystems (for example a Steam library on
+/// another Linux disk and the trash under ~/.local/share) copy, then delete.
+fn move_directory(source: &Path, destination: &Path) -> Result<(), String> {
+    match fs::rename(source, destination) {
+        Ok(()) => Ok(()),
+        Err(rename_error) => {
+            if destination.exists() {
+                return Err(format!("could not move the chart: {rename_error}"));
+            }
+            if let Err(error) = copy_directory(source, destination) {
+                let _ = fs::remove_dir_all(destination);
+                return Err(format!("could not move the chart: {error}"));
+            }
+            fs::remove_dir_all(source).map_err(|error| {
+                format!("the chart was copied but the original could not be removed: {error}")
+            })
+        }
+    }
+}
+
+fn move_to_trash(target: &Path, source: &Path) -> Result<(), String> {
+    let trash = prepare_trash_directory(target)?;
+    let original_folder_name = source
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| "the chart folder name is invalid.".to_string())?
+        .to_string();
+    let trash_id = Uuid::new_v4().to_string();
+    let destination = trash.join(format!("{trash_id}-{original_folder_name}"));
+    move_directory(source, &destination)?;
+    let trash_metadata = TrashMetadata {
+        trash_id,
+        original_folder_name,
+        deleted_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let body = serde_json::to_vec_pretty(&trash_metadata)
+        .map_err(|error| format!("could not create trash metadata: {error}"))?;
+    fs::write(destination.join(".unchartable-trash.json"), body)
+        .map_err(|error| format!("could not finish moving the chart to trash: {error}"))
+}
+
 fn is_direct_child(parent: &Path, child: &Path) -> bool {
     child.parent() == Some(parent)
 }
@@ -432,6 +592,35 @@ fn normalized_match_value(value: &str) -> String {
         .flat_map(char::to_lowercase)
         .filter(|character| character.is_alphanumeric())
         .collect()
+}
+
+/// Looser comparison used as a fallback: ignores bracketed suffixes such as
+/// "(feat. X)" or "[Extended]" and anything after "feat."/"ft.", so the same
+/// song written two ways is still recognized.
+fn loose_match_value(value: &str) -> String {
+    let lower = value.to_lowercase();
+    let mut cut = lower.len();
+    for marker in [" feat.", " feat ", " ft.", " ft ", " featuring "] {
+        if let Some(index) = lower.find(marker) {
+            cut = cut.min(index);
+        }
+    }
+    let mut depth = 0usize;
+    let mut kept = String::with_capacity(cut);
+    for character in lower[..cut].chars() {
+        match character {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => kept.push(character),
+            _ => {}
+        }
+    }
+    let loose = normalized_match_value(&kept);
+    if loose.is_empty() {
+        normalized_match_value(value)
+    } else {
+        loose
+    }
 }
 
 fn chart_text_value<'a>(body: &'a str, key: &str) -> Option<&'a str> {
@@ -522,7 +711,7 @@ fn scan_installed(target: &Path) -> Result<Vec<InstalledChart>, String> {
             continue;
         }
         let folder_name = entry.file_name().to_string_lossy().to_string();
-        if folder_name.starts_with(".unchartable-") {
+        if folder_name.starts_with(".unchartable-") || is_legacy_backup_folder(&folder_name) {
             continue;
         }
         let metadata = read_install_metadata(&path);
@@ -565,7 +754,7 @@ fn scan_installed(target: &Path) -> Result<Vec<InstalledChart>, String> {
             manual_identity,
         });
     }
-    charts.sort_by(|left, right| left.title.to_lowercase().cmp(&right.title.to_lowercase()));
+    charts.sort_by_key(|left| left.title.to_lowercase());
     Ok(charts)
 }
 
@@ -701,9 +890,8 @@ fn migrate_legacy_trash(legacy: &Path, trash: &Path) -> Result<(), String> {
                 destination.display()
             ));
         }
-        fs::rename(&source, &destination).map_err(|error| {
-            format!("could not move the old trash outside CustomSongs: {error}")
-        })?;
+        move_directory(&source, &destination)
+            .map_err(|error| format!("could not move the old trash outside CustomSongs: {error}"))?;
     }
     fs::remove_dir(legacy)
         .map_err(|error| format!("could not remove the old CustomSongs trash folder: {error}"))
@@ -770,11 +958,10 @@ fn install_folder_name(
     title: &str,
     _charter: &str,
 ) -> String {
-    if source_path != staging_path {
-        if let Some(existing_name) = source_path.file_name().and_then(|name| name.to_str()) {
+    if source_path != staging_path
+        && let Some(existing_name) = source_path.file_name().and_then(|name| name.to_str()) {
             return sanitize_folder_name(existing_name);
         }
-    }
     generated_install_folder_name(title)
 }
 
@@ -1105,8 +1292,12 @@ fn finalize_install(
     fs::write(source_path.join(".unchartable.json"), metadata_body)
         .map_err(|error| format!("could not write install metadata: {error}"))?;
 
-    let backup =
-        destination.with_extension(format!("unchartable-backup-{}", Uuid::new_v4().simple()));
+    let parent = destination
+        .parent()
+        .ok_or_else(|| "the chart destination has no parent folder.".to_string())?;
+    // Dot-prefixed so neither the library scan nor a half-finished install can
+    // ever show it as a second copy of the chart.
+    let backup = parent.join(format!(".unchartable-backup-{}", Uuid::new_v4().simple()));
     if destination.exists() {
         fs::rename(destination, &backup)
             .map_err(|error| format!("could not back up the existing chart: {error}"))?;
@@ -1129,9 +1320,14 @@ fn finalize_install(
         let backups = prepare_backup_directory(target)?;
         let backup_id = Uuid::new_v4().to_string();
         let backup_destination = backups.join(&backup_id);
-        fs::rename(&backup, &backup_destination).map_err(|error| {
-            format!("chart installed, but its backup could not be saved: {error}")
-        })?;
+        if let Err(error) = move_directory(&backup, &backup_destination) {
+            // The new version is installed; never leave the old copy inside
+            // CustomSongs, where the game would list it as a duplicate.
+            eprintln!("chart installed, but its backup could not be saved: {error}");
+            let _ = fs::remove_dir_all(&backup);
+            let _ = fs::remove_dir_all(&backup_destination);
+            return Ok(());
+        }
         let previous = read_install_metadata(&backup_destination);
         let backup_metadata = BackupMetadata {
             backup_id,
@@ -1170,11 +1366,20 @@ fn validate_local_archive(archive_path: &Path) -> Result<(u64, ArchiveFormat), S
 }
 
 fn matching_local_chart(target: &Path, identity: &ManualChartIdentity) -> Option<PathBuf> {
-    let title = normalized_match_value(&identity.title);
-    let artist = normalized_match_value(&identity.artist);
-    scan_installed(target).ok()?.into_iter().find_map(|chart| {
-        if normalized_match_value(&chart.title) != title
-            || normalized_match_value(chart.artist.as_deref().unwrap_or_default()) != artist
+    matching_local_chart_in(scan_installed(target).ok()?, identity, false)
+}
+
+fn matching_local_chart_in(
+    installed: Vec<InstalledChart>,
+    identity: &ManualChartIdentity,
+    unmanaged_only: bool,
+) -> Option<PathBuf> {
+    let title = loose_match_value(&identity.title);
+    let artist = loose_match_value(&identity.artist);
+    installed.into_iter().find_map(|chart| {
+        if (unmanaged_only && chart.managed)
+            || loose_match_value(&chart.title) != title
+            || loose_match_value(chart.artist.as_deref().unwrap_or_default()) != artist
         {
             return None;
         }
@@ -1255,7 +1460,7 @@ fn inspect_archive_for_import(
     Ok((result, staging, source))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn inspect_chart_archive(
     archive_path: String,
     target_directory: String,
@@ -1266,7 +1471,7 @@ fn inspect_chart_archive(
     Ok(inspection)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn import_chart_archive(
     archive_path: String,
     target_directory: String,
@@ -1301,6 +1506,30 @@ fn import_chart_archive(
     Ok(destination.to_string_lossy().to_string())
 }
 
+/// Older versions left backups as `<folder>.unchartable-backup-<id>` inside
+/// CustomSongs when they could not be moved, so the game listed the chart
+/// several times.
+fn is_legacy_backup_folder(name: &str) -> bool {
+    name.rsplit_once(".unchartable-backup-")
+        .is_some_and(|(_, id)| !id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+}
+
+/// Moves leftover backup folders from CustomSongs into the restorable trash.
+fn tidy_legacy_backups(target: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(target) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            is_legacy_backup_folder(&name) || name.starts_with(".unchartable-backup-")
+        })
+        .filter(|entry| move_to_trash(target, &entry.path()).is_ok())
+        .count()
+}
+
 fn is_repairable_temporary_item(name: &str) -> bool {
     if name.starts_with(".unchartable-import-") || name.starts_with(".unchartable-write-test-") {
         return true;
@@ -1316,11 +1545,11 @@ fn is_repairable_temporary_item(name: &str) -> bool {
     Uuid::parse_str(operation_id).is_ok()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn repair_library(path: String) -> Result<RepairReport, String> {
     let target = PathBuf::from(path);
     validate_target_directory(&target)?;
-    let mut removed_temporary_items = 0;
+    let mut removed_temporary_items = tidy_legacy_backups(&target);
     for entry in fs::read_dir(&target)
         .map_err(|error| format!("could not inspect CustomSongs: {error}"))?
         .flatten()
@@ -1358,7 +1587,7 @@ fn repair_library(path: String) -> Result<RepairReport, String> {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_operation_history(path: String) -> Result<Vec<OperationRecord>, String> {
     let target = PathBuf::from(path);
     validate_target_directory(&target)?;
@@ -1400,7 +1629,7 @@ fn add_directory_to_zip(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn export_local_pack(
     path: String,
     output_path: String,
@@ -1448,12 +1677,12 @@ fn export_local_pack(
     Ok(output.to_string_lossy().to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_app_state() -> Result<AppState, String> {
     app_state_for_path(default_custom_songs_path())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn validate_custom_songs_path(path: String) -> Result<AppState, String> {
     app_state_for_path(PathBuf::from(path))
 }
@@ -1463,36 +1692,28 @@ fn open_custom_songs_folder(app: AppHandle, path: String) -> Result<(), String> 
     let target = PathBuf::from(&path);
     validate_target_directory(&target)?;
 
-    app.opener()
-        .open_path(&path, None::<&str>)
-        .map_err(|error| {
-            format!(
-                "could not open the custom songs directory: {}",
-                error.to_string()
-            )
-        })
+    open_path(&app, &path)
+        .map_err(|error| format!("could not open the custom songs directory: {error}"))
 }
 
 #[tauri::command]
 fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
     let parsed = parse_allowed_external_url(&url)?;
 
-    app.opener()
-        .open_url(parsed.as_str(), None::<&str>)
-        .map_err(|error| {
-            format!(
-                "could not open the UNCHARTABLE website: {}",
-                error.to_string()
-            )
-        })
+    open_url(&app, parsed.as_str())
+        .map_err(|error| format!("could not open the UNCHARTABLE website: {error}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_installed_charts(path: String) -> Result<Vec<InstalledChart>, String> {
-    scan_installed(&PathBuf::from(path))
+    let target = PathBuf::from(path);
+    if validate_target_directory(&target).is_ok() {
+        tidy_legacy_backups(&target);
+    }
+    scan_installed(&target)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn trash_installed_chart(path: String, chart_id: String) -> Result<(), String> {
     validate_chart_id(&chart_id)?;
     let target = PathBuf::from(path);
@@ -1506,30 +1727,12 @@ fn trash_installed_chart(path: String, chart_id: String) -> Result<(), String> {
         return Err("refusing to remove a chart outside CustomSongs.".to_string());
     }
 
-    let trash = prepare_trash_directory(&target)?;
-    let original_folder_name = source
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| "the chart folder name is invalid.".to_string())?
-        .to_string();
-    let trash_id = Uuid::new_v4().to_string();
-    let destination = trash.join(format!("{trash_id}-{original_folder_name}"));
-    fs::rename(&source, &destination)
-        .map_err(|error| format!("could not move the chart to trash: {error}"))?;
-    let trash_metadata = TrashMetadata {
-        trash_id,
-        original_folder_name,
-        deleted_at: chrono::Utc::now().to_rfc3339(),
-    };
-    let body = serde_json::to_vec_pretty(&trash_metadata)
-        .map_err(|error| format!("could not create trash metadata: {error}"))?;
-    fs::write(destination.join(".unchartable-trash.json"), body)
-        .map_err(|error| format!("could not finish moving the chart to trash: {error}"))?;
+    move_to_trash(&target, &source)?;
     append_operation(&target, "remove", &title, "Moved to the UNCHARTABLE trash");
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_trashed_charts(path: String) -> Result<Vec<TrashItem>, String> {
     let target = PathBuf::from(path);
     validate_target_directory(&target)?;
@@ -1569,7 +1772,7 @@ fn list_trashed_charts(path: String) -> Result<Vec<TrashItem>, String> {
     Ok(items)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn restore_trashed_chart(path: String, trash_id: String) -> Result<String, String> {
     validate_chart_id(&trash_id)?;
     let target = PathBuf::from(path);
@@ -1590,7 +1793,7 @@ fn restore_trashed_chart(path: String, trash_id: String) -> Result<String, Strin
         }
         let destination = unique_install_path(&target, &metadata.original_folder_name);
         let _ = fs::remove_file(source.join(".unchartable-trash.json"));
-        fs::rename(&source, &destination)
+        move_directory(&source, &destination)
             .map_err(|error| format!("could not restore the chart: {error}"))?;
         append_operation(
             &target,
@@ -1603,7 +1806,7 @@ fn restore_trashed_chart(path: String, trash_id: String) -> Result<String, Strin
     Err("the trashed chart could not be found.".to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn empty_chart_trash(path: String) -> Result<usize, String> {
     let target = PathBuf::from(path);
     validate_target_directory(&target)?;
@@ -1629,7 +1832,7 @@ fn empty_chart_trash(path: String) -> Result<usize, String> {
     Ok(removed)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_chart_backups(path: String) -> Result<Vec<BackupItem>, String> {
     let target = PathBuf::from(path);
     validate_target_directory(&target)?;
@@ -1654,7 +1857,7 @@ fn list_chart_backups(path: String) -> Result<Vec<BackupItem>, String> {
     Ok(items)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn restore_chart_backup(path: String, backup_id: String) -> Result<String, String> {
     validate_chart_id(&backup_id)?;
     let target = PathBuf::from(path);
@@ -1679,7 +1882,7 @@ fn restore_chart_backup(path: String, backup_id: String) -> Result<String, Strin
     if let Some(current_path) = current {
         let replacement_id = Uuid::new_v4().to_string();
         let replacement = backups.join(&replacement_id);
-        fs::rename(&current_path, &replacement)
+        move_directory(&current_path, &replacement)
             .map_err(|error| format!("could not preserve the current chart version: {error}"))?;
         let current_metadata = read_install_metadata(&replacement);
         let body = serde_json::to_vec_pretty(&BackupMetadata {
@@ -1698,7 +1901,7 @@ fn restore_chart_backup(path: String, backup_id: String) -> Result<String, Strin
     }
 
     let _ = fs::remove_file(source_path.join(".unchartable-backup.json"));
-    if let Err(error) = fs::rename(&source_path, &destination) {
+    if let Err(error) = move_directory(&source_path, &destination) {
         return Err(format!(
             "could not restore the selected chart version: {error}"
         ));
@@ -1713,7 +1916,7 @@ fn restore_chart_backup(path: String, backup_id: String) -> Result<String, Strin
     Ok(destination.to_string_lossy().to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_chart_backup(path: String, backup_id: String) -> Result<(), String> {
     validate_chart_id(&backup_id)?;
     let target = PathBuf::from(path);
@@ -1728,7 +1931,7 @@ fn delete_chart_backup(path: String, backup_id: String) -> Result<(), String> {
     fs::remove_dir_all(item).map_err(|error| format!("could not delete this backup: {error}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn diagnose_library(path: String) -> Result<DiagnosticReport, String> {
     let target = PathBuf::from(path);
     validate_target_directory(&target)?;
@@ -1754,22 +1957,220 @@ fn diagnose_library(path: String) -> Result<DiagnosticReport, String> {
     })
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DuplicateMember {
+    path: String,
+    folder_name: String,
+    title: String,
+    artist: Option<String>,
+    charter: Option<String>,
+    managed: bool,
+    playable: bool,
+    size_bytes: u64,
+    installed_at: Option<String>,
+    keep: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DuplicateGroup {
+    /// Why the copies were grouped; currently always "identical-files".
+    reason: String,
+    title: String,
+    members: Vec<DuplicateMember>,
+    reclaimable_bytes: u64,
+}
+
+/// Hash of every chart `.txt` in a folder (by file name, case-insensitive), so
+/// two folders holding byte-identical charts are found even when renamed.
+const AUDIO_EXTENSIONS: [&str; 7] = ["mp3", "ogg", "wav", "flac", "opus", "m4a", "aac"];
+
+/// Hashes a chart's playable content: every chart `.txt` and every audio file.
+/// Two folders are duplicates only when this matches exactly; a single changed
+/// note or a re-encoded song means a different version, not a copy.
+fn chart_fingerprint(path: &Path) -> Option<String> {
+    let mut files = Vec::new();
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            if entry_path.is_dir() {
+                pending.push(entry_path);
+                continue;
+            }
+            let extension = entry_path
+                .extension()
+                .and_then(|value| value.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if extension == "txt" || AUDIO_EXTENSIONS.contains(&extension.as_str()) {
+                let relative = entry_path
+                    .strip_prefix(path)
+                    .unwrap_or(&entry_path)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .to_lowercase();
+                files.push((relative, extension != "txt", entry_path));
+            }
+        }
+    }
+    // A folder without both a chart and its audio cannot be compared reliably.
+    if !files.iter().any(|(_, audio, _)| !audio) || !files.iter().any(|(_, audio, _)| *audio) {
+        return None;
+    }
+    files.sort();
+    let mut hash = Sha256::new();
+    for (_, _, file) in files {
+        let mut reader = fs::File::open(file).ok()?;
+        let mut content = Sha256::new();
+        std::io::copy(&mut reader, &mut content).ok()?;
+        // File names are left out on purpose: renaming a copy does not make it a new chart.
+        hash.update(content.finalize());
+    }
+    Some(format!("{:x}", hash.finalize()))
+}
+
+/// Recognizes the names file managers give to copied folders, such as
+/// "Song - Copy", "Song - Cópia", "Song (2)" or "Song copy 3".
+fn looks_like_copy(folder_name: &str) -> bool {
+    let name = folder_name.trim().to_lowercase();
+    // "Song (2)"
+    if let Some(inner) = name.strip_suffix(')')
+        && let Some((_, number)) = inner.rsplit_once('(')
+        && !number.is_empty()
+        && number.chars().all(|character| character.is_ascii_digit())
+    {
+        return true;
+    }
+    // "Song - Copy", "Song copy 3", "Song - Cópia"
+    let without_number = name.trim_end_matches(|character: char| character.is_ascii_digit() || character == ' ');
+    ["copy", "cópia", "copia", "kopie", "copie"]
+        .iter()
+        .any(|word| without_number.ends_with(word))
+}
+
+fn duplicate_groups(charts: Vec<InstalledChart>, fingerprints: &[Option<String>]) -> Vec<DuplicateGroup> {
+    use std::collections::HashMap;
+    let mut grouped: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, fingerprint) in fingerprints.iter().enumerate() {
+        if let Some(fingerprint) = fingerprint.as_deref() {
+            grouped.entry(fingerprint).or_default().push(index);
+        }
+    }
+    let mut groups: Vec<DuplicateGroup> = grouped
+        .into_values()
+        .filter(|indices| indices.len() > 1)
+        .map(|indices| {
+            // Keep the copy UNCHARTABLE can update, then a playable one, then the
+            // original: a folder that does not look like a copy, installed first,
+            // with the shortest name.
+            let keep = *indices
+                .iter()
+                .max_by(|&&left, &&right| {
+                    let rank = |chart: &InstalledChart| {
+                        (
+                            chart.managed && chart.updates_enabled,
+                            chart.managed,
+                            chart.playable,
+                            !looks_like_copy(&chart.folder_name),
+                            std::cmp::Reverse(chart.installed_at.clone().unwrap_or_default()),
+                            std::cmp::Reverse(chart.folder_name.chars().count()),
+                        )
+                    };
+                    rank(&charts[left]).cmp(&rank(&charts[right]))
+                })
+                .expect("group has members");
+            let reclaimable_bytes = indices
+                .iter()
+                .filter(|&&index| index != keep)
+                .map(|&index| charts[index].size_bytes)
+                .sum();
+            let mut members: Vec<DuplicateMember> = indices
+                .iter()
+                .map(|&index| {
+                    let chart = &charts[index];
+                    DuplicateMember {
+                        path: chart.path.clone(),
+                        folder_name: chart.folder_name.clone(),
+                        title: chart.title.clone(),
+                        artist: chart.artist.clone(),
+                        charter: chart.charter.clone(),
+                        managed: chart.managed,
+                        playable: chart.playable,
+                        size_bytes: chart.size_bytes,
+                        installed_at: chart.installed_at.clone(),
+                        keep: index == keep,
+                    }
+                })
+                .collect();
+            members.sort_by_key(|member| !member.keep);
+            DuplicateGroup {
+                reason: "identical-files".to_string(),
+                title: charts[keep].title.clone(),
+                members,
+                reclaimable_bytes,
+            }
+        })
+        .collect();
+    groups.sort_by_key(|left| left.title.to_lowercase());
+    groups
+}
+
+#[tauri::command(async)]
+fn find_duplicate_charts(path: String) -> Result<Vec<DuplicateGroup>, String> {
+    let target = PathBuf::from(path);
+    let charts = scan_installed(&target)?;
+    let fingerprints: Vec<Option<String>> = charts
+        .iter()
+        .map(|chart| chart_fingerprint(Path::new(&chart.path)))
+        .collect();
+    Ok(duplicate_groups(charts, &fingerprints))
+}
+
+/// Moves any chart folder (managed or manual) to the UNCHARTABLE trash so a
+/// duplicate can be removed and still restored later.
+#[tauri::command(async)]
+fn trash_chart_folder(path: String, installed_path: String) -> Result<(), String> {
+    let target = PathBuf::from(path);
+    validate_target_directory(&target)?;
+    let installed_path = PathBuf::from(installed_path);
+    if !is_direct_child(&target, &installed_path) || !installed_path.is_dir() {
+        return Err("this chart is outside the selected CustomSongs folder.".to_string());
+    }
+    let title = read_install_metadata(&installed_path)
+        .map(|value| value.title)
+        .filter(|value| !value.is_empty())
+        .or_else(|| inspect_manual_chart_identity(&installed_path).map(|value| value.title))
+        .unwrap_or_else(|| "Chart".to_string());
+    move_to_trash(&target, &installed_path)?;
+    append_operation(&target, "remove", &title, "Removed a duplicate copy");
+    Ok(())
+}
+
 fn chart_matches_manual_identity(
     chart: &serde_json::Value,
     identity: &ManualChartIdentity,
 ) -> bool {
+    chart_matches_identity_with(chart, identity, normalized_match_value)
+}
+
+fn chart_matches_identity_with(
+    chart: &serde_json::Value,
+    identity: &ManualChartIdentity,
+    normalize: fn(&str) -> String,
+) -> bool {
     let title_matches = chart
         .get("title")
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|value| {
-            normalized_match_value(value) == normalized_match_value(&identity.title)
-        });
+        .is_some_and(|value| normalize(value) == normalize(&identity.title));
     let artist_matches = chart
         .get("artist")
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|value| {
-            normalized_match_value(value) == normalized_match_value(&identity.artist)
-        });
+        .is_some_and(|value| normalize(value) == normalize(&identity.artist));
     if !title_matches || !artist_matches || identity.creators.is_empty() {
         return false;
     }
@@ -1816,22 +2217,26 @@ fn unique_manual_match(
     candidates: &[serde_json::Value],
     identity: &ManualChartIdentity,
 ) -> Option<serde_json::Value> {
-    let mut matching = candidates
-        .iter()
-        .filter(|chart| chart_matches_manual_identity(chart, identity));
-    let matched = matching.next()?.clone();
-    matching.next().is_none().then_some(matched)
+    // Exact title/artist first; only when nothing matches exactly fall back to
+    // the looser comparison. Either way the match must be unambiguous.
+    for normalize in [normalized_match_value as fn(&str) -> String, loose_match_value] {
+        let mut matching = candidates
+            .iter()
+            .filter(|chart| chart_matches_identity_with(chart, identity, normalize));
+        if let Some(matched) = matching.next() {
+            return matching.next().is_none().then(|| matched.clone());
+        }
+    }
+    None
 }
 
 #[tauri::command]
 async fn find_manual_chart_matches(path: String) -> Result<Vec<ManualChartMatch>, String> {
     let target = PathBuf::from(path);
-    let installed = scan_installed(&target)?;
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|error| format!("could not prepare manual chart matching: {error}"))?;
+    let installed = tauri::async_runtime::spawn_blocking(move || scan_installed(&target))
+        .await
+        .map_err(|error| format!("could not scan CustomSongs: {error}"))??;
+    let client = http_client()?;
     let candidates = installed
         .into_iter()
         .filter(|item| !item.managed && item.playable)
@@ -1839,14 +2244,18 @@ async fn find_manual_chart_matches(path: String) -> Result<Vec<ManualChartMatch>
 
     Ok(
         futures_util::stream::iter(candidates.map(|(installed_path, identity)| {
-            let client = client.clone();
             async move {
                 let mut url = Url::parse(&format!("{API_ORIGIN}/api/charts")).ok()?;
                 url.query_pairs_mut()
                     .append_pair("page", "0")
                     .append_pair("pageSize", "100")
                     .append_pair("q", &format!("{} {}", identity.title, identity.artist));
-                let response = client.get(url).send().await.ok()?;
+                let response = client
+                    .get(url)
+                    .timeout(std::time::Duration::from_secs(20))
+                    .send()
+                    .await
+                    .ok()?;
                 if !response.status().is_success() {
                     return None;
                 }
@@ -1886,12 +2295,9 @@ async fn adopt_manual_chart(
     }
     let identity = inspect_manual_chart_identity(&installed_path)
         .ok_or_else(|| "could not read this manual chart metadata.".to_string())?;
-    let body = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|error| format!("could not prepare chart verification: {error}"))?
+    let body = http_client()?
         .get(format!("{API_ORIGIN}/api/charts/{chart_id}"))
+        .timeout(std::time::Duration::from_secs(20))
         .send()
         .await
         .map_err(|error| format!("could not verify this chart: {error}"))?
@@ -1903,7 +2309,9 @@ async fn adopt_manual_chart(
     let chart = body
         .get("chart")
         .ok_or_else(|| "UNCHARTABLE did not return this chart.".to_string())?;
-    if !chart_matches_manual_identity(chart, &identity) {
+    if !chart_matches_manual_identity(chart, &identity)
+        && !chart_matches_identity_with(chart, &identity, loose_match_value)
+    {
         return Err("the installed files no longer match this UNCHARTABLE chart.".to_string());
     }
     let metadata = InstallMetadata {
@@ -1965,7 +2373,7 @@ fn set_chart_updates(
         .map_err(|error| format!("could not save chart preferences: {error}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_all_chart_updates(path: String, enabled: bool) -> Result<usize, String> {
     let target = PathBuf::from(path);
     validate_target_directory(&target)?;
@@ -1998,69 +2406,75 @@ fn set_all_chart_updates(path: String, enabled: bool) -> Result<usize, String> {
 #[tauri::command]
 async fn check_installed_updates(path: String) -> Result<Vec<UpdateCandidate>, String> {
     let target = PathBuf::from(path);
-    let installed = scan_installed(&target)?;
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|error| format!("could not prepare update checks: {error}"))?;
-    let mut updates = Vec::new();
-    for item in installed
+    let installed = tauri::async_runtime::spawn_blocking(move || scan_installed(&target))
+        .await
+        .map_err(|error| format!("could not scan CustomSongs: {error}"))??;
+    let client = http_client()?;
+    let checks = installed
         .into_iter()
         .filter(|item| item.managed && item.updates_enabled)
-    {
-        let Some(chart_id) = item.chart_id else {
-            continue;
+        .filter_map(|item| Some((item.chart_id?, item.updated_at)));
+    // Check several charts at once instead of one request after another.
+    let mut updates: Vec<UpdateCandidate> =
+        futures_util::stream::iter(checks.map(|(chart_id, installed_version)| async move {
+            let response = client
+                .get(format!("{API_ORIGIN}/api/charts/{chart_id}"))
+                .timeout(std::time::Duration::from_secs(20))
+                .send()
+                .await
+                .ok()
+                .filter(|response| response.status().is_success())?;
+            let chart = response
+                .json::<serde_json::Value>()
+                .await
+                .ok()?
+                .get("chart")
+                .cloned()?;
+            if !chart
+                .get("hasDirectDownload")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            let latest_version = chart
+                .get("contentUpdatedAt")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| chart.get("updatedAt").and_then(serde_json::Value::as_str))
+                .unwrap_or_default()
+                .to_string();
+            if latest_version.is_empty() || installed_version.as_deref() == Some(&latest_version)
+            {
+                return None;
+            }
+            Some(UpdateCandidate {
+                chart,
+                installed_version,
+                latest_version,
+            })
+        }))
+        .buffer_unordered(6)
+        .filter_map(async move |item| item)
+        .collect()
+        .await;
+    updates.sort_by(|left, right| {
+        let title = |value: &UpdateCandidate| {
+            value
+                .chart
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_lowercase()
         };
-        let response = match client
-            .get(format!("{API_ORIGIN}/api/charts/{chart_id}"))
-            .send()
-            .await
-        {
-            Ok(response) if response.status().is_success() => response,
-            _ => continue,
-        };
-        let Ok(body) = response.json::<serde_json::Value>().await else {
-            continue;
-        };
-        let Some(chart) = body.get("chart").cloned() else {
-            continue;
-        };
-        if !chart
-            .get("hasDirectDownload")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let latest_version = chart
-            .get("contentUpdatedAt")
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| chart.get("updatedAt").and_then(serde_json::Value::as_str))
-            .unwrap_or_default()
-            .to_string();
-        if latest_version.is_empty() || item.updated_at.as_deref() == Some(&latest_version) {
-            continue;
-        }
-        updates.push(UpdateCandidate {
-            chart,
-            installed_version: item.updated_at,
-            latest_version,
-        });
-    }
+        title(left).cmp(&title(right))
+    });
     Ok(updates)
 }
 
 #[tauri::command]
 fn launch_unbeatable(app: AppHandle) -> Result<(), String> {
-    app.opener()
-        .open_url("steam://run/2240620", None::<&str>)
-        .map_err(|error| {
-            format!(
-                "could not ask Steam to launch UNBEATABLE: {}",
-                error.to_string()
-            )
-        })
+    open_url(&app, "steam://run/2240620")
+        .map_err(|error| format!("could not ask Steam to launch UNBEATABLE: {error}"))
 }
 
 #[tauri::command]
@@ -2069,14 +2483,28 @@ async fn fetch_charts(
     page: u32,
     difficulty: String,
     ranked_only: bool,
+    sort: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    const SORTS: [&str; 8] = [
+        "newest",
+        "oldest",
+        "most_downloaded",
+        "least_downloaded",
+        "most_liked",
+        "least_liked",
+        "most_viewed",
+        "least_viewed",
+    ];
+    let sort = sort
+        .filter(|value| SORTS.contains(&value.as_str()))
+        .unwrap_or_else(|| "newest".to_string());
     let mut url =
         Url::parse(&format!("{API_ORIGIN}/api/charts")).map_err(|error| error.to_string())?;
     {
         let mut params = url.query_pairs_mut();
         params.append_pair("page", &page.to_string());
         params.append_pair("pageSize", "24");
-        params.append_pair("sort", "newest");
+        params.append_pair("sort", &sort);
         if !query.trim().is_empty() {
             params.append_pair("q", query.trim());
         }
@@ -2087,39 +2515,15 @@ async fn fetch_charts(
             params.append_pair("ranked", "1");
         }
     }
-    reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|error| format!("could not prepare the catalog request: {error}"))?
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| format!("could not reach unchartable.site: {error}"))?
-        .error_for_status()
-        .map_err(|error| format!("UNCHARTABLE returned an error: {error}"))?
-        .json()
-        .await
-        .map_err(|error| format!("could not read the chart catalog: {error}"))
+    fetch_api_json(url, "chart catalog", 30).await
 }
 
 #[tauri::command]
 async fn fetch_chart(chart_id: String) -> Result<serde_json::Value, String> {
     validate_chart_id(&chart_id)?;
-    let payload = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|error| format!("could not prepare the chart request: {error}"))?
-        .get(format!("{API_ORIGIN}/api/charts/{chart_id}"))
-        .send()
-        .await
-        .map_err(|error| format!("could not reach unchartable.site: {error}"))?
-        .error_for_status()
-        .map_err(|error| format!("UNCHARTABLE returned an error: {error}"))?
-        .json::<serde_json::Value>()
-        .await
-        .map_err(|error| format!("could not read the chart: {error}"))?;
+    let url = Url::parse(&format!("{API_ORIGIN}/api/charts/{chart_id}"))
+        .map_err(|error| error.to_string())?;
+    let payload = fetch_api_json(url, "chart", 30).await?;
 
     payload
         .get("chart")
@@ -2140,39 +2544,15 @@ async fn fetch_packs(page: u32, query: String) -> Result<serde_json::Value, Stri
             params.append_pair("q", query.trim());
         }
     }
-    reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(45))
-        .build()
-        .map_err(|error| format!("could not prepare the pack request: {error}"))?
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| format!("could not reach unchartable.site: {error}"))?
-        .error_for_status()
-        .map_err(|error| format!("UNCHARTABLE returned an error: {error}"))?
-        .json()
-        .await
-        .map_err(|error| format!("could not read the pack catalog: {error}"))
+    fetch_api_json(url, "pack catalog", 45).await
 }
 
 #[tauri::command]
 async fn fetch_pack(pack_id: String) -> Result<serde_json::Value, String> {
     validate_chart_id(&pack_id)?;
-    let payload = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(45))
-        .build()
-        .map_err(|error| format!("could not prepare the pack request: {error}"))?
-        .get(format!("{API_ORIGIN}/api/packs/{pack_id}"))
-        .send()
-        .await
-        .map_err(|error| format!("could not reach unchartable.site: {error}"))?
-        .error_for_status()
-        .map_err(|error| format!("UNCHARTABLE returned an error: {error}"))?
-        .json::<serde_json::Value>()
-        .await
-        .map_err(|error| format!("could not read the pack: {error}"))?;
+    let url = Url::parse(&format!("{API_ORIGIN}/api/packs/{pack_id}"))
+        .map_err(|error| error.to_string())?;
+    let payload = fetch_api_json(url, "pack", 45).await?;
 
     payload
         .get("pack")
@@ -2361,7 +2741,25 @@ async fn install_chart(
     .map_err(|error| error.to_string())?;
 
     let archive_sha256 = format!("{:x}", hash.finalize());
-    let existing = find_existing_install(&target, &chart_id);
+    let existing = find_existing_install(&target, &chart_id).or_else(|| {
+        // A manually installed copy of this same chart is replaced (and backed
+        // up) instead of installing a second, duplicate folder next to it.
+        let mut creators = HashSet::new();
+        let normalized_charter = normalized_match_value(&charter);
+        if !normalized_charter.is_empty() {
+            creators.insert(normalized_charter);
+        }
+        let identity = ManualChartIdentity {
+            title: title.clone(),
+            artist: artist.clone(),
+            creators,
+            ..ManualChartIdentity::default()
+        };
+        if identity.creators.is_empty() {
+            return None;
+        }
+        matching_local_chart_in(scan_installed(&target).ok()?, &identity, true)
+    });
     let archive_format = match detect_archive_format(&archive_path) {
         Ok(format) => format,
         Err(error) => {
@@ -2454,9 +2852,74 @@ mod tests {
         linux_custom_songs_candidates, list_chart_backups, list_operation_history,
         list_trashed_charts, migrate_legacy_trash, new_install_path, parse_allowed_external_url,
         proton_custom_songs_path, repair_library, restore_chart_backup, restore_trashed_chart,
-        sanitize_folder_name, scan_installed, set_all_chart_updates, trash_installed_chart,
-        unique_manual_match, validate_local_archive,
+        sanitize_folder_name, scan_installed, set_all_chart_updates,
+        trash_installed_chart, unique_manual_match, validate_local_archive,
     };
+
+    #[test]
+    fn recognizes_copied_folder_names() {
+        use super::looks_like_copy;
+        for name in ["Drifting - Copy", "HITO MANIA - Cópia", "Song (2)", "Song copy 3"] {
+            assert!(looks_like_copy(name), "{name}");
+        }
+        for name in ["Drifting", "Copycat", "Song (feat. Someone)", "Copy Machine Song"] {
+            assert!(!looks_like_copy(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn loose_matching_ignores_featuring_and_bracketed_suffixes() {
+        use super::loose_match_value;
+        assert_eq!(loose_match_value("Song (feat. Someone)"), loose_match_value("song"));
+        assert_eq!(loose_match_value("Song [Extended Mix]"), "song");
+        assert_eq!(loose_match_value("Artist ft. Guest"), "artist");
+        assert_eq!(loose_match_value("(only brackets)"), "onlybrackets");
+    }
+
+    #[test]
+    fn groups_duplicate_charts_and_keeps_the_managed_copy() {
+        use super::{find_duplicate_charts, move_directory};
+        let temporary = tempdir().expect("temporary directory");
+        let root = temporary.path();
+        let write_chart = |folder: &str, notes: &str, audio: &[u8], metadata: Option<&str>| {
+            let directory = root.join(folder);
+            std::fs::create_dir_all(&directory).expect("chart folder");
+            std::fs::write(
+                directory.join("chart.txt"),
+                format!("Title: Same Song\nArtist: Band\nCreator: alice\n{notes}"),
+            )
+            .expect("chart txt");
+            std::fs::write(directory.join("audio.mp3"), audio).expect("audio");
+            if let Some(chart_id) = metadata {
+                std::fs::write(
+                    directory.join(".unchartable.json"),
+                    format!(
+                        r#"{{"chartId":"{chart_id}","title":"Same Song","artist":"Band","charter":"alice","archiveSha256":"","source":"x"}}"#
+                    ),
+                )
+                .expect("metadata");
+            }
+        };
+        write_chart("Managed", "1 2 3", b"audio", Some("00000000-0000-4000-8000-000000000001"));
+        write_chart("Manual copy", "1 2 3", b"audio", None);
+        // Same song and charter, but edited notes or different audio: another version.
+        write_chart("Edited notes", "1 2 4", b"audio", None);
+        write_chart("Other audio", "1 2 3", b"remaster", None);
+
+        let groups = find_duplicate_charts(root.to_string_lossy().to_string()).expect("groups");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].reason, "identical-files");
+        let members = &groups[0].members;
+        assert_eq!(members.len(), 2);
+        assert!(members[0].keep && members[0].managed);
+        assert_eq!(members[1].folder_name, "Manual copy");
+
+        let moved = root.join("moved");
+        move_directory(&root.join("Other audio"), &moved).expect("move");
+        assert!(moved.join("chart.txt").exists());
+        assert!(!root.join("Other audio").exists());
+    }
+
     use std::{
         fs::File,
         io::Write,
@@ -3285,9 +3748,17 @@ mod tests {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    {
+        linux::prefer_system_wayland_client();
+        linux::configure_webview();
+    }
+    app_update::cleanup_previous_update();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(InstallRuntime::default())
+        .manage(std::sync::Arc::new(covers::CoverCache::default()))
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
@@ -3298,10 +3769,24 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            let handle = app.handle().clone();
+            std::thread::spawn(move || covers::prune_old_covers(&handle));
+            if let Some(window) = app.get_webview_window("main") {
+                window_frame::style_system_border(&window);
+            }
             #[cfg(target_os = "windows")]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
                 app.deep_link().register_all()?;
+            }
+            // .deb/.rpm register unchartable:// through their desktop file; an
+            // AppImage has none, so register it for the current user at runtime.
+            #[cfg(target_os = "linux")]
+            if linux::running_as_appimage() {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                if let Err(error) = app.deep_link().register_all() {
+                    eprintln!("could not register unchartable:// links: {error}");
+                }
             }
 
             let show = MenuItem::with_id(app, "show", "Open UNCHARTABLE", true, None::<&str>)?;
@@ -3333,29 +3818,35 @@ pub fn run() {
                         button_state: MouseButtonState::Up,
                         ..
                     } = event
-                    {
-                        if let Some(window) = tray.app_handle().get_webview_window("main") {
+                        && let Some(window) = tray.app_handle().get_webview_window("main") {
                             let _ = window.show();
                             let _ = window.unminimize();
                             let _ = window.set_focus();
                         }
-                    }
                 })
                 .build(app)?;
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+            // Closing the window quits the app. Hiding to the tray left people with a
+            // process they could not find (the icon sits in the overflow area on
+            // Windows and is missing on many Linux desktops).
+            if let WindowEvent::CloseRequested { .. } = event {
+                window.app_handle().exit(0);
             }
         })
         .invoke_handler(tauri::generate_handler![
             adopt_manual_chart,
+            app_update::check_app_update,
+            app_update::install_app_update,
+            app_update::open_release_page,
+            covers::chart_cover,
             cancel_install,
             check_installed_updates,
             fetch_charts,
             find_manual_chart_matches,
+            find_duplicate_charts,
+            trash_chart_folder,
             get_app_state,
             empty_chart_trash,
             delete_chart_backup,

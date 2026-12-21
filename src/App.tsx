@@ -1,15 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   Archive,
   Bug,
+  CopyX,
+  Sparkles,
   Check,
   CheckSquare,
   ChevronLeft,
   ChevronRight,
+  Copy,
   CircleAlert,
   Download,
   ExternalLink,
@@ -23,6 +27,7 @@ import {
   Library,
   Link2,
   LoaderCircle,
+  Minus,
   Moon,
   Package,
   PackageCheck,
@@ -40,15 +45,20 @@ import {
   Undo2,
   Upload,
   Wrench,
-  X
+  X,
+  Languages,
+  ListFilter,
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import "@fontsource-variable/geist";
+import "@fontsource-variable/geist-mono";
 import "./App.css";
 import appPackage from "../package.json";
 import {
   API_ORIGIN,
   buildBugReportUrl,
-  buildChartCoverUrl,
   buildChartPreviewUrl,
   buildChartPublicUrl,
   chartMatchesInstalledChart,
@@ -58,9 +68,16 @@ import {
   formatDuration,
   isArchiveDrop,
   parseInstallDeepLink,
+  duplicateReasonLabel,
+  formatTimestamp,
+  appLocale,
   type AppState,
+  type AppUpdateInfo,
+  type AppUpdateProgress,
+  type DuplicateGroup,
   type BackupItem,
   type Chart,
+  type ChartDetails,
   type ChartCatalog,
   type ChartPack,
   type DiagnosticReport,
@@ -75,6 +92,12 @@ import {
   type TrashItem,
   type UpdateCandidate
 } from "./lib";
+import { ChartDetailsPanel } from "./chartDetails";
+import { Select } from "./select";
+import { shouldShowWhatsNew, WhatsNew } from "./whatsNew";
+import { useCoverSrc } from "./covers";
+import { getLanguage, setLanguage, t, type Language } from "./i18n";
+import { ReleaseNotes } from "./releaseNotes";
 
 type View = "charts" | "packs" | "downloads" | "updates" | "settings";
 type Theme = "light" | "dark";
@@ -92,14 +115,20 @@ const installQueueStorageKey = "unchartable:install-queue";
 const localPacksStorageKey = "unchartable:local-packs";
 const apiCachePrefix = "unchartable:api-cache:";
 const apiCacheLifetime = 5 * 60 * 1000;
+const apiCacheStaleLifetime = 7 * 24 * 60 * 60 * 1000;
 
-function readApiCache<T>(key: string): T | null {
+function readApiCache<T>(key: string, allowStale = false): T | null {
   try {
     const cached = JSON.parse(localStorage.getItem(`${apiCachePrefix}${key}`) || "null") as {
+      storedAt?: number;
       expiresAt: number;
       value: T;
     } | null;
-    return cached && cached.expiresAt > Date.now() ? cached.value : null;
+    if (!cached) return null;
+    const storedAt = cached.storedAt ?? cached.expiresAt - apiCacheLifetime;
+    const fresh = cached.expiresAt > Date.now();
+    const usableOffline = allowStale && storedAt + apiCacheStaleLifetime > Date.now();
+    return fresh || usableOffline ? cached.value : null;
   } catch {
     return null;
   }
@@ -108,12 +137,19 @@ function readApiCache<T>(key: string): T | null {
 function writeApiCache<T>(key: string, value: T) {
   try {
     localStorage.setItem(`${apiCachePrefix}${key}`, JSON.stringify({
+      storedAt: Date.now(),
       expiresAt: Date.now() + apiCacheLifetime,
       value
     }));
   } catch {
     // Cache failure should never block the app.
   }
+}
+
+function errorMessage(error: unknown, fallback: string) {
+  if (error instanceof Error && error.message) return error.message;
+  if (typeof error === "string" && error.trim()) return error;
+  return fallback;
 }
 
 function readLocalPacks(): LocalPack[] {
@@ -151,31 +187,71 @@ async function openExternalUrl(url: string) {
   window.open(url, "_blank", "noopener,noreferrer");
 }
 
-async function fetchCatalog(query: string, page: number, difficulty: string, rankedOnly: boolean) {
-  const cacheKey = `charts:${query}:${page}:${difficulty}:${rankedOnly}`;
+type SortField = "date" | "downloads" | "likes" | "views";
+
+function sortCharts(charts: Chart[], field: SortField, descending: boolean) {
+  const value = (chart: Chart & { likeCount?: number; viewCount?: number; approvedAt?: string | null; createdAt?: string }) => {
+    if (field === "downloads") return chart.downloadCount ?? 0;
+    if (field === "likes") return chart.likeCount ?? 0;
+    if (field === "views") return chart.viewCount ?? 0;
+    return Date.parse(chart.approvedAt ?? chart.createdAt ?? chart.updatedAt) || 0;
+  };
+  const direction = descending ? -1 : 1;
+  return [...charts].sort((left, right) => (value(left) - value(right)) * direction);
+}
+
+/** Maps the sort menu and the direction switch to the site's sort names. */
+function catalogSort(field: SortField, descending: boolean) {
+  if (field === "date") return descending ? "newest" : "oldest";
+  return `${descending ? "most" : "least"}_${field === "downloads" ? "downloaded" : field === "likes" ? "liked" : "viewed"}`;
+}
+
+async function fetchCatalog(query: string, page: number, difficulty: string, rankedOnly: boolean, sort: string) {
+  const cacheKey = `charts:${query}:${page}:${difficulty}:${rankedOnly}:${sort}`;
   const cached = readApiCache<ChartCatalog>(cacheKey);
   if (cached) return cached;
-  if (isTauri()) {
-    const result = await invoke<ChartCatalog>("fetch_charts", { difficulty, page, query, rankedOnly });
+  try {
+    if (isTauri()) {
+      const result = await invoke<ChartCatalog>("fetch_charts", { difficulty, page, query, rankedOnly, sort });
+      writeApiCache(cacheKey, result);
+      return result;
+    }
+    const params = new URLSearchParams({ page: String(page), pageSize: "24", sort });
+    if (query) params.set("q", query);
+    if (difficulty) params.set("difficulty", difficulty);
+    if (rankedOnly) params.set("ranked", "1");
+    const response = await fetch(`/api/charts?${params}`);
+    if (!response.ok) throw new Error(`UNCHARTABLE returned ${response.status}.`);
+    const result = await response.json() as ChartCatalog;
     writeApiCache(cacheKey, result);
     return result;
+  } catch (error) {
+    const stale = readApiCache<ChartCatalog>(cacheKey, true);
+    if (stale) return stale;
+    throw error;
   }
-  const params = new URLSearchParams({ page: String(page), pageSize: "24", sort: "newest" });
-  if (query) params.set("q", query);
-  if (difficulty) params.set("difficulty", difficulty);
-  if (rankedOnly) params.set("ranked", "1");
-  const response = await fetch(`${API_ORIGIN}/api/charts?${params}`);
-  if (!response.ok) throw new Error("Could not load charts.");
-  const result = await response.json() as ChartCatalog;
-  writeApiCache(cacheKey, result);
-  return result;
+}
+
+const chartDetailsCache = new Map<string, Promise<ChartDetails>>();
+
+/** Loads a chart's full details once per session; failures are retried next time. */
+function fetchChartDetails(chartId: string) {
+  let pending = chartDetailsCache.get(chartId);
+  if (!pending) {
+    pending = (fetchChart(chartId) as Promise<ChartDetails>).catch((error: unknown) => {
+      chartDetailsCache.delete(chartId);
+      throw error;
+    });
+    chartDetailsCache.set(chartId, pending);
+  }
+  return pending;
 }
 
 async function fetchChart(chartId: string) {
   if (isTauri()) return invoke<Chart>("fetch_chart", { chartId });
-  const response = await fetch(`${API_ORIGIN}/api/charts/${encodeURIComponent(chartId)}`);
+  const response = await fetch(`/api/charts/${encodeURIComponent(chartId)}`);
   const payload = await response.json() as { chart?: Chart };
-  if (!response.ok || !payload.chart) throw new Error("Could not load this chart.");
+  if (!response.ok || !payload.chart) throw new Error(t("Could not load this chart."));
   return payload.chart;
 }
 
@@ -183,26 +259,32 @@ async function fetchPacks(query: string, page: number) {
   const cacheKey = `packs:full:${query}:${page}`;
   const cached = readApiCache<PackCatalog>(cacheKey);
   if (cached) return cached;
-  if (isTauri()) {
-    const result = await invoke<PackCatalog>("fetch_packs", { page, query });
+  try {
+    if (isTauri()) {
+      const result = await invoke<PackCatalog>("fetch_packs", { page, query });
+      writeApiCache(cacheKey, result);
+      return result;
+    }
+    const params = new URLSearchParams({ page: String(page), pageSize: "12" });
+    params.set("charts", "all");
+    if (query) params.set("q", query);
+    const response = await fetch(`/api/packs?${params}`);
+    if (!response.ok) throw new Error(`UNCHARTABLE returned ${response.status}.`);
+    const result = await response.json() as PackCatalog;
     writeApiCache(cacheKey, result);
     return result;
+  } catch (error) {
+    const stale = readApiCache<PackCatalog>(cacheKey, true);
+    if (stale) return stale;
+    throw error;
   }
-  const params = new URLSearchParams({ page: String(page), pageSize: "12" });
-  params.set("charts", "all");
-  if (query) params.set("q", query);
-  const response = await fetch(`${API_ORIGIN}/api/packs?${params}`);
-  if (!response.ok) throw new Error("Could not load packs.");
-  const result = await response.json() as PackCatalog;
-  writeApiCache(cacheKey, result);
-  return result;
 }
 
 async function fetchPack(packId: string) {
   if (isTauri()) return invoke<ChartPack>("fetch_pack", { packId });
-  const response = await fetch(`${API_ORIGIN}/api/packs/${encodeURIComponent(packId)}`);
+  const response = await fetch(`/api/packs/${encodeURIComponent(packId)}`);
   const payload = await response.json() as { pack?: ChartPack };
-  if (!response.ok || !payload.pack) throw new Error("Could not load this pack.");
+  if (!response.ok || !payload.pack) throw new Error(t("Could not load this pack."));
   return payload.pack;
 }
 
@@ -219,6 +301,8 @@ function App() {
   const [query, setQuery] = useState("");
   const [difficulty, setDifficulty] = useState("");
   const [rankedOnly, setRankedOnly] = useState(false);
+  const [sortField, setSortField] = useState<SortField>("date");
+  const [sortDescending, setSortDescending] = useState(true);
   const [page, setPage] = useState(0);
   const [catalog, setCatalog] = useState<ChartCatalog>({ charts: [], count: 0, nextPage: null });
   const [loading, setLoading] = useState(true);
@@ -228,6 +312,26 @@ function App() {
   const [installedCharts, setInstalledCharts] = useState<InstalledChart[]>([]);
   const [installedQuery, setInstalledQuery] = useState("");
   const [manualMatches, setManualMatches] = useState<ManualChartMatch[]>([]);
+  const [detailsChart, setDetailsChart] = useState<Chart | null>(null);
+  const [appUpdateCheckedAt, setAppUpdateCheckedAt] = useState<number | null>(null);
+  const mainRef = useRef<HTMLElement>(null);
+  const [whatsNewOpen, setWhatsNewOpen] = useState(() => shouldShowWhatsNew(appPackage.version));
+  const [language, setLanguageState] = useState<Language>(getLanguage);
+  const changeLanguage = useCallback((next: Language) => {
+    setLanguage(next);
+    setLanguageState(next);
+  }, []);
+  const closeDetails = useCallback(() => setDetailsChart(null), []);
+  const [duplicateGroups, setDuplicateGroups] = useState<DuplicateGroup[]>([]);
+  const [duplicateBusy, setDuplicateBusy] = useState(false);
+  const [appUpdate, setAppUpdate] = useState<AppUpdateInfo | null>(null);
+  const [appUpdateProgress, setAppUpdateProgress] = useState<AppUpdateProgress | null>(null);
+  const [appUpdateError, setAppUpdateError] = useState<string | null>(null);
+  const [appUpdateChecking, setAppUpdateChecking] = useState(false);
+  const [appUpdateBannerHidden, setAppUpdateBannerHidden] = useState(false);
+  const [checkAppUpdatesOnStart, setCheckAppUpdatesOnStart] = useState(
+    () => localStorage.getItem("unchartable:app-update-check") !== "off"
+  );
   const [trashItems, setTrashItems] = useState<TrashItem[]>([]);
   const [libraryLoading, setLibraryLoading] = useState(false);
   const [bulkUpdatesLoading, setBulkUpdatesLoading] = useState(false);
@@ -279,12 +383,12 @@ function App() {
       setImportInspections(inspections);
       setUpdateMessage(
         failures.length
-          ? `${failures.length} archive${failures.length === 1 ? "" : "s"} could not be validated. ${failures[0]}`
+          ? t("{count} archive(s) could not be validated. {reason}", { count: failures.length, reason: failures[0] })
           : ""
       );
     } catch (error) {
       setImportInspections([]);
-      setUpdateMessage(`Import validation failed: ${String(error)}`);
+      setUpdateMessage(t("Import validation failed: {a0}", { a0: String(error) }));
     } finally {
       setImportLoading(false);
     }
@@ -340,7 +444,7 @@ function App() {
       setDropState(null);
       setView("downloads");
       if (!isArchiveDrop(event.payload.paths)) {
-        setUpdateMessage("Drop only ZIP, 7Z, or RAR chart archives.");
+        setUpdateMessage(t("Drop only ZIP, 7Z, or RAR chart archives."));
         return;
       }
       void inspectArchives(event.payload.paths);
@@ -434,17 +538,27 @@ function App() {
     setLoading(true);
     setCatalogError("");
     try {
-      setCatalog(await fetchCatalog(query, page, difficulty, rankedOnly));
+      const sort = catalogSort(sortField, sortDescending);
+      const result = await fetchCatalog(query, page, difficulty, rankedOnly, sort);
+      // A text search comes back ordered by relevance, so apply the chosen order here.
+      setCatalog(query ? { ...result, charts: sortCharts(result.charts, sortField, sortDescending) } : result);
+      // Warm the cache for the next page so "next" opens instantly.
+      if (result.nextPage !== null) void fetchCatalog(query, result.nextPage, difficulty, rankedOnly, sort).catch(() => undefined);
     } catch (error) {
-      setCatalogError(error instanceof Error ? error.message : "Could not load charts.");
+      setCatalogError(errorMessage(error, t("Could not load charts.")));
     } finally {
       setLoading(false);
     }
-  }, [difficulty, page, query, rankedOnly]);
+  }, [difficulty, page, query, rankedOnly, sortDescending, sortField]);
 
   useEffect(() => {
     void loadCharts();
   }, [loadCharts]);
+
+  // A new page of results starts at the top instead of where the last one ended.
+  useEffect(() => {
+    if (mainRef.current) mainRef.current.scrollTop = 0;
+  }, [page, packPage]);
 
   const loadPacks = useCallback(async () => {
     if (view !== "packs") return;
@@ -467,7 +581,7 @@ function App() {
         return next;
       });
     } catch (error) {
-      setPackError(error instanceof Error ? error.message : "Could not load packs.");
+      setPackError(errorMessage(error, t("Could not load packs.")));
     } finally {
       setPacksLoading(false);
     }
@@ -493,8 +607,11 @@ function App() {
       void invoke<ManualChartMatch[]>("find_manual_chart_matches", { path: targetDirectory })
         .then(setManualMatches)
         .catch(() => setManualMatches([]));
+      void invoke<DuplicateGroup[]>("find_duplicate_charts", { path: targetDirectory })
+        .then((groups) => setDuplicateGroups(Array.isArray(groups) ? groups : []))
+        .catch(() => setDuplicateGroups([]));
     } catch (error) {
-      setUpdateMessage(`Could not scan CustomSongs: ${String(error)}`);
+      setUpdateMessage(t("Could not scan CustomSongs: {a0}", { a0: String(error) }));
       setLibraryLoading(false);
     }
   }, [targetDirectory]);
@@ -502,6 +619,98 @@ function App() {
   useEffect(() => {
     void refreshLibrary();
   }, [refreshLibrary]);
+
+  const checkAppUpdate = useCallback(async (manual: boolean) => {
+    if (!isTauri()) return;
+    setAppUpdateChecking(true);
+    setAppUpdateError(null);
+    try {
+      // A manual check keeps the spinner up briefly so the click visibly did something.
+      const [info] = await Promise.all([
+        invoke<AppUpdateInfo>("check_app_update"),
+        manual ? new Promise((resolve) => setTimeout(resolve, 600)) : null
+      ]);
+      setAppUpdate(info ?? null);
+      if (manual) {
+        setAppUpdateBannerHidden(false);
+        setAppUpdateCheckedAt(Date.now());
+      }
+    } catch (error) {
+      if (manual) setAppUpdateError(String(error));
+    } finally {
+      setAppUpdateChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (checkAppUpdatesOnStart) void checkAppUpdate(false);
+    // Only on launch; the settings toggle does not re-trigger a check.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    void listen<AppUpdateProgress>("app-update-progress", ({ payload }) => setAppUpdateProgress(payload))
+      .then((cleanup) => { unlisten = cleanup; });
+    return () => unlisten?.();
+  }, []);
+
+  async function installAppUpdate() {
+    if (!appUpdate) return;
+    if (appUpdate.installKind === "manual") {
+      await invoke("open_release_page", { url: appUpdate.releaseUrl }).catch((error) => setAppUpdateError(String(error)));
+      return;
+    }
+    setAppUpdateError(null);
+    setAppUpdateProgress({ downloadedBytes: 0, stage: "downloading", totalBytes: appUpdate.assetSize });
+    try {
+      await invoke("install_app_update");
+    } catch (error) {
+      setAppUpdateProgress(null);
+      setAppUpdateError(String(error));
+    }
+  }
+
+  async function openReleaseLink(url: string) {
+    const command = url.startsWith("https://github.com/ddecry/UNCHARTABLE_App/releases/") ? "open_release_page" : "open_external_url";
+    await invoke(command, { url }).catch(() => undefined);
+  }
+
+  async function trashDuplicate(installedPath: string) {
+    if (!targetDirectory) return;
+    setDuplicateBusy(true);
+    try {
+      await invoke("trash_chart_folder", { installedPath, path: targetDirectory });
+      await refreshLibrary();
+    } catch (error) {
+      setUpdateMessage(t("Could not remove the duplicate: {a0}", { a0: String(error) }));
+    } finally {
+      setDuplicateBusy(false);
+    }
+  }
+
+  async function trashAllDuplicates() {
+    if (!targetDirectory) return;
+    const extras = duplicateGroups.flatMap((group) => group.members.filter((member) => !member.keep));
+    setDuplicateBusy(true);
+    let removed = 0;
+    for (const member of extras) {
+      try {
+        await invoke("trash_chart_folder", { installedPath: member.path, path: targetDirectory });
+        removed += 1;
+      } catch (error) {
+        setUpdateMessage(t("Could not remove {a0}: {a1}", { a0: member.folderName, a1: String(error) }));
+      }
+    }
+    if (removed) setUpdateMessage(t("Moved {a0} duplicate cop{a1} to the trash. Restore them from trash anytime.", { a0: removed, a1: removed === 1 ? "y" : "ies" }));
+    await refreshLibrary();
+    setDuplicateBusy(false);
+  }
+
+  const appUpdatePercent = appUpdateProgress?.totalBytes
+    ? Math.min(100, Math.round((appUpdateProgress.downloadedBytes / appUpdateProgress.totalBytes) * 100))
+    : null;
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -586,7 +795,7 @@ function App() {
 
   async function chooseDirectory() {
     if (!isTauri()) return;
-    const selected = await open({ directory: true, multiple: false, title: "Choose UNBEATABLE CustomSongs folder" });
+    const selected = await open({ directory: true, multiple: false, title: t("Choose UNBEATABLE CustomSongs folder") });
     if (!selected || Array.isArray(selected)) return;
     try {
       const state = await invoke<AppState>("validate_custom_songs_path", { path: selected });
@@ -604,7 +813,7 @@ function App() {
     try {
       await invoke("open_custom_songs_folder", { path: targetDirectory });
     } catch (error) {
-      window.alert(`Could not open the CustomSongs folder.\n\n${String(error)}`);
+      window.alert(t("Could not open the CustomSongs folder.\n\n{a0}", { a0: String(error) }));
     }
   }
 
@@ -665,12 +874,12 @@ function App() {
 
     if (!targetDirectory) {
       setView("settings");
-      setUpdateMessage("Choose your UNBEATABLE CustomSongs folder to install this chart.");
+      setUpdateMessage(t("Choose your UNBEATABLE CustomSongs folder to install this chart."));
       return;
     }
     if (installedIds.has(chartId)) {
       setView("downloads");
-      setUpdateMessage("This chart is already installed.");
+      setUpdateMessage(t("This chart is already installed."));
       return;
     }
     if (installing[chartId]) {
@@ -704,7 +913,7 @@ function App() {
         if (!cancelled && completed === updates.length) setUpdateMessage("");
         if (!cancelled) setUpdateCandidates([]);
       } catch (error) {
-        if (!cancelled) setUpdateMessage(`Automatic update check failed: ${String(error)}`);
+        if (!cancelled) setUpdateMessage(t("Automatic update check failed: {a0}", { a0: String(error) }));
       }
     };
     void checkForUpdates();
@@ -717,13 +926,13 @@ function App() {
 
   async function removeInstalled(chart: InstalledChart) {
     if (!chart.chartId || !chart.managed || !targetDirectory) return;
-    if (!window.confirm(`Move "${chart.title}" to UNCHARTABLE trash?`)) return;
+    if (!window.confirm(t("Move \"{a0}\" to UNCHARTABLE trash?", { a0: chart.title }))) return;
     try {
       await invoke("trash_installed_chart", { path: targetDirectory, chartId: chart.chartId });
-      setUpdateMessage(`${chart.title} moved to trash.`);
+      setUpdateMessage(t("{a0} moved to trash.", { a0: chart.title }));
       await refreshLibrary();
     } catch (error) {
-      setUpdateMessage(`Could not remove ${chart.title}: ${String(error)}`);
+      setUpdateMessage(t("Could not remove {a0}: {a1}", { a0: chart.title, a1: String(error) }));
     }
   }
 
@@ -731,22 +940,22 @@ function App() {
     if (!targetDirectory) return;
     try {
       await invoke("restore_trashed_chart", { path: targetDirectory, trashId: item.trashId });
-      setUpdateMessage(`${item.title} restored.`);
+      setUpdateMessage(t("{a0} restored.", { a0: item.title }));
       await refreshLibrary();
     } catch (error) {
-      setUpdateMessage(`Could not restore ${item.title}: ${String(error)}`);
+      setUpdateMessage(t("Could not restore {a0}: {a1}", { a0: item.title, a1: String(error) }));
     }
   }
 
   async function emptyTrash() {
     if (!targetDirectory || trashItems.length === 0) return;
-    if (!window.confirm(`Permanently delete ${trashItems.length} chart${trashItems.length === 1 ? "" : "s"} from trash?`)) return;
+    if (!window.confirm(t("Permanently delete {a0} chart{a1} from trash?", { a0: trashItems.length, a1: trashItems.length === 1 ? "" : "s" }))) return;
     try {
       const removed = await invoke<number>("empty_chart_trash", { path: targetDirectory });
-      setUpdateMessage(`${removed} trashed chart${removed === 1 ? "" : "s"} permanently deleted.`);
+      setUpdateMessage(t("{a0} trashed chart{a1} permanently deleted.", { a0: removed, a1: removed === 1 ? "" : "s" }));
       await refreshLibrary();
     } catch (error) {
-      setUpdateMessage(`Could not empty trash: ${String(error)}`);
+      setUpdateMessage(t("Could not empty trash: {a0}", { a0: String(error) }));
     }
   }
 
@@ -761,7 +970,7 @@ function App() {
       setUpdateMessage("");
       await refreshLibrary();
     } catch (error) {
-      setUpdateMessage(`Could not enable updates for ${chart.title}: ${String(error)}`);
+      setUpdateMessage(t("Could not enable updates for {a0}: {a1}", { a0: chart.title, a1: String(error) }));
     }
   }
 
@@ -782,7 +991,7 @@ function App() {
       setInstalledCharts((current) =>
         current.map((item) => item.path === chart.path ? { ...item, updatesEnabled: !enabled } : item)
       );
-      setUpdateMessage(`Could not change updates for ${chart.title}: ${String(error)}`);
+      setUpdateMessage(t("Could not change updates for {a0}: {a1}", { a0: chart.title, a1: String(error) }));
     }
   }
 
@@ -812,13 +1021,13 @@ function App() {
       setAutomaticUpdates(true);
       localStorage.setItem("unchartable:auto-updates", "on");
       setUpdateMessage(
-        `${managed} chart update${managed === 1 ? "" : "s"} enabled` +
-        `${adopted > 0 ? `, including ${adopted} newly linked local chart${adopted === 1 ? "" : "s"}` : ""}` +
-        `${failed > 0 ? `. ${failed} local chart${failed === 1 ? "" : "s"} could not be linked` : ""}.`
+        t("Automatic updates enabled for {count} chart(s).", { count: managed }) +
+        (adopted > 0 ? ` ${t("{count} local chart(s) newly linked.", { count: adopted })}` : "") +
+        (failed > 0 ? ` ${t("{count} local chart(s) could not be linked.", { count: failed })}` : "")
       );
       await refreshLibrary();
     } catch (error) {
-      setUpdateMessage(`Could not enable every chart update: ${String(error)}`);
+      setUpdateMessage(t("Could not enable every chart update: {a0}", { a0: String(error) }));
     } finally {
       setBulkUpdatesLoading(false);
     }
@@ -832,12 +1041,12 @@ function App() {
       setUpdateCandidates(updates);
       if (showMessage) {
         setUpdateMessage(updates.length
-          ? `${updates.length} chart update${updates.length === 1 ? "" : "s"} available.`
-          : "Your managed charts are up to date.");
+          ? t("{count} chart update(s) available.", { count: updates.length })
+          : t("Your managed charts are up to date."));
       }
       return updates;
     } catch (error) {
-      if (showMessage) setUpdateMessage(`Could not check chart updates: ${String(error)}`);
+      if (showMessage) setUpdateMessage(t("Could not check chart updates: {a0}", { a0: String(error) }));
       return [];
     } finally {
       setUpdatesLoading(false);
@@ -850,7 +1059,7 @@ function App() {
       if (await install(candidate.chart)) completed += 1;
     }
     await checkUpdates(false);
-    setUpdateMessage(`${completed} of ${candidates.length} update${candidates.length === 1 ? "" : "s"} installed.`);
+    setUpdateMessage(t("{a0} of {a1} update{a2} installed.", { a0: completed, a1: candidates.length, a2: candidates.length === 1 ? "" : "s" }));
   }
 
   async function installPack(pack: ChartPack) {
@@ -858,7 +1067,7 @@ function App() {
     try {
       completePack = await fetchPack(pack.id);
     } catch (error) {
-      setUpdateMessage(`Could not load the full pack: ${String(error)}`);
+      setUpdateMessage(t("Could not load the full pack: {a0}", { a0: String(error) }));
       return;
     }
     const visibleChartIds = new Set(pack.charts.map((chart) => chart.id));
@@ -868,7 +1077,7 @@ function App() {
       return selected && !installedIds.has(chart.id);
     });
     if (charts.length === 0) {
-      setUpdateMessage("Every selected chart from this pack is already installed.");
+      setUpdateMessage(t("Every selected chart from this pack is already installed."));
       return;
     }
     setView("downloads");
@@ -876,7 +1085,7 @@ function App() {
     for (const chart of charts) {
       if (await install(chart)) completed += 1;
     }
-    setUpdateMessage(`${completed} of ${charts.length} selected pack chart${charts.length === 1 ? "" : "s"} installed.`);
+    setUpdateMessage(t("{a0} of {a1} selected pack chart{a2} installed.", { a0: completed, a1: charts.length, a2: charts.length === 1 ? "" : "s" }));
   }
 
   function togglePackChart(packId: string, chartId: string) {
@@ -889,23 +1098,23 @@ function App() {
   }
 
   async function restoreBackup(item: BackupItem) {
-    if (!targetDirectory || !window.confirm(`Restore the previous version of "${item.title}"? The current version will become a backup.`)) return;
+    if (!targetDirectory || !window.confirm(t("Restore the previous version of \"{a0}\"? The current version will become a backup.", { a0: item.title }))) return;
     try {
       await invoke("restore_chart_backup", { backupId: item.backupId, path: targetDirectory });
-      setUpdateMessage(`${item.title} restored to its previous version.`);
+      setUpdateMessage(t("{a0} restored to its previous version.", { a0: item.title }));
       await refreshLibrary();
     } catch (error) {
-      setUpdateMessage(`Could not restore ${item.title}: ${String(error)}`);
+      setUpdateMessage(t("Could not restore {a0}: {a1}", { a0: item.title, a1: String(error) }));
     }
   }
 
   async function deleteBackup(item: BackupItem) {
-    if (!targetDirectory || !window.confirm(`Permanently delete this backup of "${item.title}"?`)) return;
+    if (!targetDirectory || !window.confirm(t("Permanently delete this backup of \"{a0}\"?", { a0: item.title }))) return;
     try {
       await invoke("delete_chart_backup", { backupId: item.backupId, path: targetDirectory });
       await refreshLibrary();
     } catch (error) {
-      setUpdateMessage(`Could not delete this backup: ${String(error)}`);
+      setUpdateMessage(t("Could not delete this backup: {a0}", { a0: String(error) }));
     }
   }
 
@@ -916,7 +1125,7 @@ function App() {
     try {
       setDiagnostic(await invoke<DiagnosticReport>("diagnose_library", { path: targetDirectory }));
     } catch (error) {
-      setUpdateMessage(`Diagnostics failed: ${String(error)}`);
+      setUpdateMessage(t("Diagnostics failed: {a0}", { a0: String(error) }));
     } finally {
       setDiagnosticLoading(false);
     }
@@ -928,7 +1137,7 @@ function App() {
       directory: false,
       filters: [{ name: "Chart archive", extensions: ["zip", "7z", "rar"] }],
       multiple: true,
-      title: "Import chart archives"
+      title: t("Import chart archives")
     });
     if (!selected) return;
     await inspectArchives(Array.isArray(selected) ? selected : [selected]);
@@ -941,7 +1150,7 @@ function App() {
       ? importInspections
       : importInspections.filter((inspection) => !inspection.conflictPath);
     if (!pending.length) {
-      setUpdateMessage("Every selected chart is already installed.");
+      setUpdateMessage(t("Every selected chart is already installed."));
       return;
     }
     setImportLoading(true);
@@ -963,7 +1172,7 @@ function App() {
       const skipped = importInspections.length - pending.length;
       setUpdateMessage([
         `${imported} chart${imported === 1 ? "" : "s"} imported.`,
-        skipped ? `${skipped} already installed.` : "",
+        skipped ? t("{count} already installed.", { count: skipped }) : "",
         failed ? `${failed} failed.` : ""
       ].filter(Boolean).join(" "));
       setImportInspections([]);
@@ -980,11 +1189,11 @@ function App() {
       const report = await invoke<RepairReport>("repair_library", { path: targetDirectory });
       setRepairReport(report);
       setUpdateMessage(
-        `Library repair removed ${report.removedTemporaryItems} temporary item${report.removedTemporaryItems === 1 ? "" : "s"} and found ${report.invalidChartPaths.length} incomplete chart folder${report.invalidChartPaths.length === 1 ? "" : "s"}.`
+        t("Library repair removed {removed} temporary item(s) and found {invalid} incomplete chart folder(s).", { removed: report.removedTemporaryItems, invalid: report.invalidChartPaths.length })
       );
       await refreshLibrary();
     } catch (error) {
-      setUpdateMessage(`Library repair failed: ${String(error)}`);
+      setUpdateMessage(t("Library repair failed: {a0}", { a0: String(error) }));
     } finally {
       setRepairLoading(false);
     }
@@ -995,7 +1204,7 @@ function App() {
       .filter((chart) => selectedInstalled.has(chart.path) && chart.playable)
       .map((chart) => chart.path);
     if (!chartPaths.length) return;
-    const name = window.prompt("Name this local pack:");
+    const name = window.prompt(t("Name this local pack:"));
     if (!name?.trim()) return;
     setLocalPacks((current) => [{
       chartPaths,
@@ -1004,7 +1213,7 @@ function App() {
       name: name.trim()
     }, ...current]);
     setSelectedInstalled(new Set());
-    setUpdateMessage(`${name.trim()} saved as a local pack.`);
+    setUpdateMessage(t("{a0} saved as a local pack.", { a0: name.trim() }));
   }
 
   async function exportLocalPack(pack: LocalPack) {
@@ -1012,7 +1221,7 @@ function App() {
     const output = await save({
       defaultPath: `${pack.name.replace(/[<>:"/\\|?*]+/g, "").trim() || "UNCHARTABLE Pack"}.zip`,
       filters: [{ name: "ZIP archive", extensions: ["zip"] }],
-      title: "Export local chart pack"
+      title: t("Export local chart pack")
     });
     if (!output) return;
     try {
@@ -1022,10 +1231,10 @@ function App() {
         outputPath: output,
         path: targetDirectory
       });
-      setUpdateMessage(`${pack.name} exported successfully.`);
+      setUpdateMessage(t("{a0} exported successfully.", { a0: pack.name }));
       await refreshLibrary();
     } catch (error) {
-      setUpdateMessage(`Could not export ${pack.name}: ${String(error)}`);
+      setUpdateMessage(t("Could not export {a0}: {a1}", { a0: pack.name, a1: String(error) }));
     }
   }
 
@@ -1051,7 +1260,7 @@ function App() {
 
   async function removeSelectedCharts() {
     const selected = installedCharts.filter((chart) => selectedInstalled.has(chart.path) && chart.managed && chart.chartId);
-    if (!selected.length || !window.confirm(`Move ${selected.length} selected chart${selected.length === 1 ? "" : "s"} to trash?`)) return;
+    if (!selected.length || !window.confirm(t("Move {a0} selected chart{a1} to trash?", { a0: selected.length, a1: selected.length === 1 ? "" : "s" }))) return;
     let removed = 0;
     for (const chart of selected) {
       try {
@@ -1062,7 +1271,7 @@ function App() {
       }
     }
     setSelectedInstalled(new Set());
-    setUpdateMessage(`${removed} selected chart${removed === 1 ? "" : "s"} moved to trash.`);
+    setUpdateMessage(t("{a0} selected chart{a1} moved to trash.", { a0: removed, a1: removed === 1 ? "" : "s" }));
     await refreshLibrary();
   }
 
@@ -1070,16 +1279,16 @@ function App() {
     try {
       await invoke("launch_unbeatable");
     } catch (error) {
-      setUpdateMessage(`Could not launch UNBEATABLE: ${String(error)}`);
+      setUpdateMessage(t("Could not launch UNBEATABLE: {a0}", { a0: String(error) }));
     }
   }
 
   async function cancelInstall(chartId: string) {
     try {
       await invoke("cancel_install", { chartId });
-      setUpdateMessage("Cancelling the installation...");
+      setUpdateMessage(t("Cancelling the installation..."));
     } catch (error) {
-      setUpdateMessage(`Could not cancel the installation: ${String(error)}`);
+      setUpdateMessage(t("Could not cancel the installation: {a0}", { a0: String(error) }));
     }
   }
 
@@ -1096,87 +1305,134 @@ function App() {
 
   return (
     <div className="app-frame">
-      <aside className="sidebar">
+      <header className="titlebar" data-tauri-drag-region>
         <button className="brand" onClick={() => setView("charts")} type="button">
           <img alt="" src="/unchartable.png" />
           <span>UNCHARTABLE</span>
         </button>
-        <nav aria-label="Application">
-          <NavButton active={view === "charts"} icon={<Library />} label="charts" onClick={() => setView("charts")} />
-          <NavButton active={view === "packs"} icon={<Package />} label="packs" onClick={() => setView("packs")} />
+        <nav aria-label={t("Application")} className="tabs" data-tauri-drag-region>
+          <NavButton active={view === "charts"} icon={<Library />} label={t("Charts")} onClick={() => setView("charts")} />
+          <NavButton active={view === "packs"} icon={<Package />} label={t("Packs")} onClick={() => setView("packs")} />
           <NavButton
             active={view === "downloads"}
             badge={activeInstalls || undefined}
-            icon={<Download />}
-            label="downloads"
+            icon={<HardDrive />}
+            label={t("Library")}
             onClick={() => setView("downloads")}
           />
           <NavButton
             active={view === "updates"}
             badge={updateCandidates.length || undefined}
             icon={<RefreshCw />}
-            label="updates"
+            label={t("Updates")}
             onClick={() => {
               setView("updates");
               void checkUpdates(false);
             }}
           />
-          <NavButton active={view === "settings"} icon={<Settings />} label="settings" onClick={() => setView("settings")} />
+          <NavButton active={view === "settings"} icon={<Settings />} label={t("Settings")} onClick={() => setView("settings")} />
         </nav>
-        <div className="sidebar-foot">
-          <div className={appState?.directoryExists ? "path-state path-state-ready" : "path-state"}>
-            {appState?.directoryExists ? <Check /> : <Folder />}
-            <div>
-              <strong>{appState?.directoryExists ? "game folder ready" : "folder not confirmed"}</strong>
-              <span>{targetDirectory || "choose CustomSongs"}</span>
-            </div>
-          </div>
-          <button className="text-button" onClick={() => void openExternalUrl(API_ORIGIN)} type="button">
-            unchartable.site <ExternalLink />
+        <div className="titlebar-end" data-tauri-drag-region>
+          <button className="launch-button" onClick={() => void launchGame()} title={t("Launch UNBEATABLE through Steam")} type="button">
+            <Gamepad2 /> <span>{t("Play")}</span>
           </button>
-          <button className="launch-button" onClick={() => void launchGame()} type="button">
-            <Gamepad2 /> play UNBEATABLE
-          </button>
+          <WindowControls />
         </div>
-      </aside>
+      </header>
 
-      <main>
+      {whatsNewOpen ? <WhatsNew onClose={() => setWhatsNewOpen(false)} version={appPackage.version} /> : null}
+      {detailsChart ? (
+        <ChartDetailsPanel
+          chart={detailsChart}
+          installed={installedIds.has(detailsChart.id)}
+          installing={Boolean(installing[detailsChart.id]?.progress && installing[detailsChart.id]?.progress?.stage !== "failed" && installing[detailsChart.id]?.progress?.stage !== "complete")}
+          loadDetails={fetchChartDetails}
+          onClose={closeDetails}
+          onInstall={() => void install(detailsChart)}
+          onOpenLink={(url) => void openExternalUrl(url)}
+          onPreview={() => togglePreview(detailsChart)}
+          onSearch={(text) => {
+            setDetailsChart(null);
+            setView("charts");
+            setQueryInput(text);
+          }}
+          previewing={previewingId === detailsChart.id}
+          siteOrigin={API_ORIGIN}
+          siteUrl={buildChartPublicUrl(detailsChart)}
+        />
+      ) : null}
+      <main className="page" key={view} ref={mainRef}>
+        {appUpdate?.available && !appUpdateBannerHidden && view !== "settings" ? (
+          <div className="app-update-banner">
+            <Sparkles />
+            <div>
+              <strong>{t("UNCHARTABLE v{version} is available", { version: appUpdate.latestVersion })}</strong>
+              <span>{t("you have v{version}", { version: appUpdate.currentVersion })}{appUpdateProgress ? ` · ${appUpdateProgress.stage}${appUpdatePercent !== null ? ` ${appUpdatePercent}%` : ""}` : ""}</span>
+            </div>
+            <button onClick={() => setView("settings")} type="button">{t("what's new")}</button>
+            <button className="app-update-primary" disabled={Boolean(appUpdateProgress)} onClick={() => void installAppUpdate()} type="button">
+              <Download /> {appUpdate.installKind === "manual" ? t("download") : t("update now")}
+            </button>
+            <button aria-label={t("Hide update notice")} className="icon-only" onClick={() => setAppUpdateBannerHidden(true)} type="button"><X /></button>
+          </div>
+        ) : null}
         {view === "charts" ? (
           <>
             <header className="page-header">
-              <div>
-                <p className="kicker">community charts</p>
-                <h1>browse and install</h1>
-              </div>
-              <div className="catalog-total">{catalog.count} charts</div>
+              <div className="page-title"><h1>{t("Charts")}</h1><p>{t("{count} community charts", { count: catalog.count })}</p></div>
             </header>
 
             <section className="filter-bar">
               <label className="search-field">
                 <Search />
                 <input
-                  aria-label="Search charts"
+                  aria-label={t("Search charts")}
                   onChange={(event) => setQueryInput(event.target.value)}
-                  placeholder="search title, artist, or charter"
+                  placeholder={t("search title, artist, or charter")}
                   value={queryInput}
                 />
                 {queryInput ? (
-                  <button aria-label="Clear search" onClick={() => setQueryInput("")} type="button"><X /></button>
+                  <button aria-label={t("Clear search")} onClick={() => setQueryInput("")} type="button"><X /></button>
                 ) : null}
               </label>
-              <label className="select-field">
-                <SlidersHorizontal />
-                <select
-                  aria-label="Difficulty"
-                  onChange={(event) => {
-                    setDifficulty(event.target.value);
-                    setPage(0);
-                  }}
-                  value={difficulty}
-                >
-                  {difficulties.map((value) => <option key={value || "all"} value={value}>{value || "all difficulties"}</option>)}
-                </select>
-              </label>
+              <Select
+                icon={<SlidersHorizontal />}
+                label={t("Difficulty")}
+                onChange={(value) => {
+                  setDifficulty(value);
+                  setPage(0);
+                }}
+                options={difficulties.map((value) => ({ value, label: value || t("all difficulties") }))}
+                value={difficulty}
+              />
+              <Select
+                icon={<ListFilter />}
+                label={t("Sort by")}
+                onChange={(value) => {
+                  setSortField(value);
+                  setPage(0);
+                }}
+                options={[
+                  { value: "date", label: t("release date") },
+                  { value: "downloads", label: t("downloads") },
+                  { value: "likes", label: t("likes") },
+                  { value: "views", label: t("views") }
+                ]}
+                value={sortField}
+              />
+              <button
+                aria-label={sortDescending ? t("Highest first") : t("Lowest first")}
+                className="toggle-button sort-direction"
+                onClick={() => {
+                  setSortDescending((current) => !current);
+                  setPage(0);
+                }}
+                title={sortDescending ? t("Highest first") : t("Lowest first")}
+                type="button"
+              >
+                {sortDescending ? <ArrowDownWideNarrow /> : <ArrowUpNarrowWide />}
+                {sortField === "date" ? (sortDescending ? t("newest") : t("oldest")) : sortDescending ? t("most") : t("least")}
+              </button>
               <button
                 aria-pressed={rankedOnly}
                 className={rankedOnly ? "toggle-button toggle-button-active" : "toggle-button"}
@@ -1186,29 +1442,29 @@ function App() {
                 }}
                 type="button"
               >
-                <Gauge /> ranked
+                <Gauge /> {t("ranked")}
               </button>
             </section>
 
             {!appState?.directoryExists ? (
               <button className="setup-banner" onClick={() => setView("settings")} type="button">
                 <FolderOpen />
-                <span><strong>Confirm your CustomSongs folder</strong> before installing your first chart.</span>
+                <span><strong>{t("Confirm your CustomSongs folder")}</strong> {t("before installing your first chart.")}</span>
                 <ChevronRight />
               </button>
             ) : null}
 
             {catalogError ? (
-              <section className="empty-state">
+              <section aria-live="polite" className="empty-state" role="status">
                 <ShieldCheck />
-                <h2>could not reach the chart catalog</h2>
+                <h2>{t("Chart catalog unavailable")}</h2>
                 <p>{catalogError}</p>
-                <button onClick={() => void loadCharts()} type="button">try again</button>
+                <button onClick={() => void loadCharts()} type="button"><RefreshCw /> {t("try again")}</button>
               </section>
             ) : loading ? (
-              <section className="loading-state"><LoaderCircle /><span>loading charts</span></section>
+              <section className="loading-state"><LoaderCircle /><span>{t("loading charts")}</span></section>
             ) : catalog.charts.length === 0 ? (
-              <section className="empty-state"><Search /><h2>no charts found</h2><p>Try a different title, artist, or difficulty.</p></section>
+              <section className="empty-state"><Search /><h2>{t("No charts found")}</h2><p>{t("Try a different title, artist, or difficulty.")}</p></section>
             ) : (
               <section className="chart-grid">
                 {catalog.charts.map((chart) => (
@@ -1218,6 +1474,7 @@ function App() {
                     installed={installedIds.has(chart.id)}
                     key={chart.id}
                     onInstall={() => void install(chart)}
+                    onOpen={() => setDetailsChart(chart)}
                     onPreview={() => togglePreview(chart)}
                     previewError={previewErrorId === chart.id}
                     previewing={previewingId === chart.id}
@@ -1228,11 +1485,11 @@ function App() {
 
             <footer className="pagination">
               <button disabled={page === 0 || loading} onClick={() => setPage((current) => Math.max(0, current - 1))} type="button">
-                <ChevronLeft /> previous
+                <ChevronLeft /> {t("previous")}
               </button>
-              <span>page {page + 1}</span>
-              <button disabled={catalog.nextPage === null || loading} onClick={() => setPage(catalog.nextPage ?? page)} type="button">
-                next <ChevronRight />
+              <span>{t("page {number}", { number: page + 1 })}</span>
+              <button disabled={catalog.nextPage === null || catalog.charts.length < 24 || loading} onClick={() => setPage(catalog.nextPage ?? page)} type="button">
+                {t("next")} <ChevronRight />
               </button>
             </footer>
           </>
@@ -1241,27 +1498,26 @@ function App() {
         {view === "packs" ? (
           <>
             <header className="page-header">
-              <div><p className="kicker">community collections</p><h1>chart packs</h1></div>
-              <div className="catalog-total">{packCatalog.count} packs</div>
+              <div className="page-title"><h1>{t("Packs")}</h1><p>{t("{count} collections", { count: packCatalog.count })}</p></div>
             </header>
             <section className="filter-bar pack-filter">
               <label className="search-field">
                 <Search />
                 <input
-                  aria-label="Search packs"
+                  aria-label={t("Search packs")}
                   onChange={(event) => setPackQueryInput(event.target.value)}
-                  placeholder="search pack name or creator"
+                  placeholder={t("search pack name or creator")}
                   value={packQueryInput}
                 />
-                {packQueryInput ? <button aria-label="Clear search" onClick={() => setPackQueryInput("")} type="button"><X /></button> : null}
+                {packQueryInput ? <button aria-label={t("Clear search")} onClick={() => setPackQueryInput("")} type="button"><X /></button> : null}
               </label>
             </section>
             {packError ? (
-              <section className="empty-state"><CircleAlert /><h2>could not load packs</h2><p>{packError}</p><button onClick={() => void loadPacks()} type="button">try again</button></section>
+              <section aria-live="polite" className="empty-state" role="status"><CircleAlert /><h2>{t("Pack catalog unavailable")}</h2><p>{packError}</p><button onClick={() => void loadPacks()} type="button"><RefreshCw /> {t("try again")}</button></section>
             ) : packsLoading ? (
-              <section className="loading-state"><LoaderCircle /><span>loading packs</span></section>
+              <section className="loading-state"><LoaderCircle /><span>{t("loading packs")}</span></section>
             ) : packCatalog.packs.length === 0 ? (
-              <section className="empty-state"><Package /><h2>no packs found</h2><p>Try a different search.</p></section>
+              <section className="empty-state"><Package /><h2>{t("No packs found")}</h2><p>{t("Try a different search.")}</p></section>
             ) : (
               <section className="pack-grid">
                 {packCatalog.packs.map((pack) => {
@@ -1271,9 +1527,9 @@ function App() {
                     <article className="pack-card" key={pack.id}>
                       <div className="pack-card-head">
                         <div>
-                          <p className="kicker">{pack.owner?.displayName || "community pack"}</p>
                           <h2>{pack.name}</h2>
-                          <p>{pack.description || `${pack.chartCount} charts ready to install.`}</p>
+                          {pack.owner?.displayName ? <small className="pack-owner">{t("by {name}", { name: pack.owner.displayName })}</small> : null}
+                          <p>{pack.description || t("{count} charts ready to install.", { count: pack.chartCount })}</p>
                         </div>
                         <span>{pack.chartCount}</span>
                       </div>
@@ -1282,22 +1538,32 @@ function App() {
                           const installed = installedIds.has(chart.id);
                           const checked = selected.has(chart.id);
                           return (
-                            <button
-                              className={installed ? "pack-chart pack-chart-installed" : "pack-chart"}
-                              disabled={installed}
-                              key={chart.id}
-                              onClick={() => togglePackChart(pack.id, chart.id)}
-                              type="button"
-                            >
-                              {installed || checked ? <CheckSquare /> : <Square />}
-                              <img alt="" loading="lazy" src={buildChartCoverUrl(chart)} />
-                              <span><strong>{chart.title}</strong><small>{installed ? "installed" : `${chart.artist} · ${chart.charterName}`}</small></span>
-                            </button>
+                            <div className={installed ? "pack-chart pack-chart-installed" : "pack-chart"} key={chart.id}>
+                              <button
+                                aria-label={t(checked ? "Deselect {title}" : "Select {title}", { title: chart.title })}
+                                className="pack-chart-check"
+                                disabled={installed}
+                                onClick={() => togglePackChart(pack.id, chart.id)}
+                                type="button"
+                              >
+                                {installed || checked ? <CheckSquare /> : <Square />}
+                              </button>
+                              <button
+                                className="pack-chart-open"
+                                onClick={() => setDetailsChart(chart)}
+                                onPointerEnter={() => void fetchChartDetails(chart.id).catch(() => undefined)}
+                                title={t("Show details")}
+                                type="button"
+                              >
+                                <CoverImage chart={chart} />
+                                <span><strong>{chart.title}</strong><small>{installed ? t("installed") : `${chart.artist} · ${chart.charterName}`}</small></span>
+                              </button>
+                            </div>
                           );
                         })}
                       </div>
                       <button className="pack-install-button" disabled={remaining === 0} onClick={() => void installPack(pack)} type="button">
-                        <Package /> {remaining === 0 ? "selected charts installed" : `install ${remaining} selected`}
+                        <Package /> {remaining === 0 ? t("selected charts installed") : t("install {count} selected", { count: remaining })}
                       </button>
                     </article>
                   );
@@ -1305,9 +1571,9 @@ function App() {
               </section>
             )}
             <footer className="pagination">
-              <button disabled={packPage === 0 || packsLoading} onClick={() => setPackPage((current) => Math.max(0, current - 1))} type="button"><ChevronLeft /> previous</button>
-              <span>page {packPage + 1}</span>
-              <button disabled={packCatalog.nextPage === null || packsLoading} onClick={() => setPackPage(packCatalog.nextPage ?? packPage)} type="button">next <ChevronRight /></button>
+              <button disabled={packPage === 0 || packsLoading} onClick={() => setPackPage((current) => Math.max(0, current - 1))} type="button"><ChevronLeft /> {t("previous")}</button>
+              <span>{t("page {number}", { number: packPage + 1 })}</span>
+              <button disabled={packCatalog.nextPage === null || packCatalog.packs.length < 12 || packsLoading} onClick={() => setPackPage(packCatalog.nextPage ?? packPage)} type="button">{t("next")} <ChevronRight /></button>
             </footer>
           </>
         ) : null}
@@ -1315,42 +1581,42 @@ function App() {
         {view === "updates" ? (
           <>
             <header className="page-header">
-              <div><p className="kicker">managed library</p><h1>updates</h1></div>
+              <div className="page-title"><h1>{t("Updates")}</h1><p>{updatesLoading ? t("Checking…") : updateCandidates.length ? t("{count} available", { count: updateCandidates.length }) : t("Everything is current")}</p></div>
               <div className="download-header-actions">
-                <button disabled={updatesLoading} onClick={() => void checkUpdates()} type="button"><RefreshCw className={updatesLoading ? "spin" : ""} /> check now</button>
-                <button disabled={!updateCandidates.length || updatesLoading} onClick={() => void installUpdates(updateCandidates)} type="button"><Download /> update all</button>
+                <button disabled={updatesLoading} onClick={() => void checkUpdates()} type="button"><RefreshCw className={updatesLoading ? "spin" : ""} /> {t("check now")}</button>
+                <button disabled={!updateCandidates.length || updatesLoading} onClick={() => void installUpdates(updateCandidates)} type="button"><Download /> {t("update all")}</button>
               </div>
             </header>
-            {updateMessage ? <div className="status-banner"><PackageCheck /> {updateMessage}</div> : null}
+            {updateMessage && !updatesLoading ? <div className="status-banner"><PackageCheck /> {updateMessage}</div> : null}
             {updatesLoading && updateCandidates.length === 0 ? (
-              <section className="loading-state"><LoaderCircle /><span>checking installed versions</span></section>
+              <section className="loading-state"><LoaderCircle /><span>{t("checking installed versions")}</span></section>
             ) : updateCandidates.length === 0 ? (
-              <section className="empty-state"><PackageCheck /><h2>everything is current</h2><p>Managed charts will be checked again automatically.</p></section>
+              <section className="empty-state"><PackageCheck /><h2>{t("Everything is current")}</h2><p>{t("Managed charts will be checked again automatically.")}</p></section>
             ) : (
               <section className="update-list">
                 {updateCandidates.map((candidate) => (
                   <article className="update-row" key={candidate.chart.id}>
-                    <img alt="" src={buildChartCoverUrl(candidate.chart)} />
+                    <CoverImage chart={candidate.chart} />
                     <div>
                       <h2>{candidate.chart.title}</h2>
                       <p>{candidate.chart.artist} · charted by {candidate.chart.charterName}</p>
-                      <small>installed {candidate.installedVersion ? new Date(candidate.installedVersion).toLocaleString() : "unknown"} · published {new Date(candidate.latestVersion).toLocaleString()}</small>
+                      <small>{t("installed {installed} · published {published}", { installed: candidate.installedVersion ? formatTimestamp(candidate.installedVersion, true) : t("unknown"), published: formatTimestamp(candidate.latestVersion, true) })}</small>
                     </div>
-                    <button onClick={() => void installUpdates([candidate])} type="button"><Download /> update</button>
+                    <button onClick={() => void installUpdates([candidate])} type="button"><Download /> {t("update")}</button>
                   </article>
                 ))}
               </section>
             )}
             {backups.length > 0 ? (
               <section className="library-section">
-                <div className="section-heading"><div><p className="kicker">rollback</p><h2>previous versions</h2></div><span>{backups.length}</span></div>
+                <div className="section-heading"><h2>{t("Previous versions")}</h2><span>{backups.length}</span></div>
                 <div className="backup-list">
                   {backups.map((item) => (
                     <article className="backup-row" key={item.backupId}>
                       <History />
-                      <div><strong>{item.title}</strong><small>{formatBytes(item.sizeBytes)} · saved {new Date(item.createdAt).toLocaleString()}</small></div>
-                      <button onClick={() => void restoreBackup(item)} title="restore this version" type="button"><Undo2 /> restore</button>
-                      <button className="danger-icon" onClick={() => void deleteBackup(item)} title="delete backup" type="button"><Trash2 /></button>
+                      <div><strong>{item.title}</strong><small>{formatBytes(item.sizeBytes)} · {t("saved {date}", { date: formatTimestamp(item.createdAt, true) })}</small></div>
+                      <button onClick={() => void restoreBackup(item)} title={t("restore this version")} type="button"><Undo2 /> {t("restore")}</button>
+                      <button className="danger-icon" onClick={() => void deleteBackup(item)} title={t("delete backup")} type="button"><Trash2 /></button>
                     </article>
                   ))}
                 </div>
@@ -1362,23 +1628,26 @@ function App() {
         {view === "downloads" ? (
           <>
             <header className="page-header">
-              <div><p className="kicker">downloads and CustomSongs</p><h1>your charts</h1></div>
+              <div className="page-title"><h1>{t("Library")}</h1><p>{t("{count} installed", { count: installedCharts.length })}{activeInstalls ? ` · ${t("{count} downloading", { count: activeInstalls })}` : ""}</p></div>
               <div className="download-header-actions">
-                <span className="catalog-total">{activeInstalls} active</span>
                 <button disabled={importLoading} onClick={() => void chooseChartArchive()} type="button">
-                  <Upload /> {importLoading ? "checking archive" : "import archive"}
+                  <Upload /> {importLoading ? t("checking archive") : t("import archive")}
                 </button>
                 <button disabled={repairLoading} onClick={() => void repairLocalLibrary()} type="button">
-                  <Hammer className={repairLoading ? "spin" : ""} /> repair
+                  <Hammer className={repairLoading ? "spin" : ""} /> {t("repair")}
                 </button>
-                <button disabled={libraryLoading} onClick={() => void refreshLibrary()} type="button">
-                  <RefreshCw className={libraryLoading ? "spin" : ""} /> refresh
+                <button
+                  disabled={libraryLoading}
+                  onClick={() => void refreshLibrary().then(() => setUpdateMessage(t("Library refreshed.")))}
+                  type="button"
+                >
+                  <RefreshCw className={libraryLoading ? "spin" : ""} /> {t("refresh")}
                 </button>
                 {Object.values(installing).some((entry) => entry.error) ? (
-                  <button onClick={() => void resumePausedDownloads()} type="button"><Play /> resume all</button>
+                  <button onClick={() => void resumePausedDownloads()} type="button"><Play /> {t("resume all")}</button>
                 ) : null}
                 {Object.values(installing).some((entry) => entry.progress.stage === "complete" || entry.error) ? (
-                  <button onClick={clearFinishedDownloads} type="button"><Trash2 /> clear finished</button>
+                  <button onClick={clearFinishedDownloads} type="button"><Trash2 /> {t("clear finished")}</button>
                 ) : null}
               </div>
             </header>
@@ -1388,7 +1657,7 @@ function App() {
                 <div className="import-review-icon" aria-hidden="true"><Archive /></div>
                 <div className="import-review-copy">
                   <div className="import-review-heading">
-                    <p className="kicker">{importInspections.length === 1 ? "archive checked" : `${importInspections.length} archives checked`}</p>
+                    <h2>{importInspections.length === 1 ? t("Archive checked") : t("{count} archives checked", { count: importInspections.length })}</h2>
                   </div>
                   <div className="import-review-list">
                     {importInspections.map((inspection, index) => (
@@ -1397,14 +1666,14 @@ function App() {
                           <h2>{inspection.title}</h2>
                           <div className="import-review-meta">
                             <span>{inspection.artist}</span>
-                            <span>charted by {inspection.charter}</span>
+                            <span>{t("charted by {name}", { name: inspection.charter })}</span>
                             <span>{formatBytes(inspection.archiveSizeBytes)}</span>
                           </div>
                         </div>
                         <span className="archive-format">{inspection.archiveFormat}</span>
                         {inspection.conflictPath
-                          ? <CircleAlert aria-label="already installed" />
-                          : <ShieldCheck aria-label="ready to install" />}
+                          ? <CircleAlert aria-label={t("already installed")} />
+                          : <ShieldCheck aria-label={t("ready to install")} />}
                       </article>
                     ))}
                   </div>
@@ -1413,11 +1682,11 @@ function App() {
                   <button className="import-confirm-button" disabled={importLoading} onClick={() => void confirmChartImports()} type="button">
                     <Upload /> {
                       importInspections.length === 1 && importInspections[0].conflictPath
-                        ? "install another copy"
+                        ? t("install another copy")
                         : `install ${importInspections.filter((inspection) => !inspection.conflictPath).length}`
                     }
                   </button>
-                  <button className="import-cancel-button" onClick={() => setImportInspections([])} type="button"><X /> cancel</button>
+                  <button className="import-cancel-button" onClick={() => setImportInspections([])} type="button"><X /> {t("cancel")}</button>
                 </div>
               </section>
             ) : null}
@@ -1425,16 +1694,16 @@ function App() {
               <section className="repair-report">
                 <CircleAlert />
                 <div>
-                  <strong>{repairReport.invalidChartPaths.length} incomplete chart folder{repairReport.invalidChartPaths.length === 1 ? "" : "s"} need manual attention.</strong>
+                  <strong>{t("{count} incomplete chart folder(s) need manual attention.", { count: repairReport.invalidChartPaths.length })}</strong>
                   <small>{repairReport.invalidChartPaths.slice(0, 3).join(" / ")}</small>
                 </div>
-                <button onClick={() => void openTargetDirectory()} type="button"><FolderOpen /> open folder</button>
+                <button onClick={() => void openTargetDirectory()} type="button"><FolderOpen /> {t("open folder")}</button>
               </section>
             ) : null}
             {Object.values(installing).length > 0 ? (
               <section className="library-section">
                 <div className="section-heading">
-                  <div><h2>download queue</h2></div>
+                  <div><h2>{t("Download queue")}</h2></div>
                   <span>{Object.values(installing).length}</span>
                 </div>
                 <div className="download-list">
@@ -1449,16 +1718,59 @@ function App() {
                 </div>
               </section>
             ) : null}
+            {duplicateGroups.length ? (
+              <section className="library-section duplicate-section">
+                <div className="section-heading">
+                  <div>
+                    <h2>{t("Possible duplicates")}</h2>
+                    <p className="duplicate-summary">
+                      {t("{count} chart(s) installed more than once", { count: duplicateGroups.length })} ·{" "}
+                      {t("{size} can be freed", { size: formatBytes(duplicateGroups.reduce((total, group) => total + group.reclaimableBytes, 0)) })}
+                    </p>
+                  </div>
+                  <button className="danger-button" disabled={duplicateBusy} onClick={() => void trashAllDuplicates()} type="button">
+                    <CopyX /> {t("keep one of each")}
+                  </button>
+                </div>
+                <div className="duplicate-list">
+                  {duplicateGroups.map((group) => (
+                    <article className="duplicate-group" key={group.members.map((member) => member.path).join("|")}>
+                      <header>
+                        <strong>{group.title}</strong>
+                        <span className={`duplicate-reason duplicate-reason-${group.reason}`}>{t(duplicateReasonLabel(group.reason))}</span>
+                      </header>
+                      {group.members.map((member) => (
+                        <div className={member.keep ? "duplicate-member duplicate-member-keep" : "duplicate-member"} key={member.path}>
+                          <div>
+                            <span className="duplicate-folder">{member.folderName}</span>
+                            <small>
+                              {[member.charter ? t("by {name}", { name: member.charter }) : null, member.managed ? t("managed") : t("manual"), member.playable ? null : t("incomplete"), formatBytes(member.sizeBytes)]
+                                .filter(Boolean)
+                                .join(" · ")}
+                            </small>
+                          </div>
+                          {member.keep ? (
+                            <span className="duplicate-keep"><Check /> {t("keep")}</span>
+                          ) : (
+                            <button disabled={duplicateBusy} onClick={() => void trashDuplicate(member.path)} type="button"><Trash2 /> {t("trash")}</button>
+                          )}
+                        </div>
+                      ))}
+                    </article>
+                  ))}
+                </div>
+              </section>
+            ) : null}
             <section className="library-section">
               <div className="section-heading">
-                <div><h2>installed</h2></div>
+                <div><h2>{t("Installed")}</h2></div>
                 <div className="installed-heading-tools">
                   <label className="installed-search">
                     <Search />
                     <input
-                      aria-label="Search installed charts"
+                      aria-label={t("Search installed charts")}
                       onChange={(event) => setInstalledQuery(event.target.value)}
-                      placeholder="search installed charts"
+                      placeholder={t("search installed charts")}
                       type="search"
                       value={installedQuery}
                     />
@@ -1467,11 +1779,11 @@ function App() {
                     className="enable-all-updates"
                     disabled={bulkUpdatesLoading || !canEnableAllUpdates}
                     onClick={() => void enableAllChartUpdates()}
-                    title="link recognized local charts and enable all automatic updates"
+                    title={t("link recognized local charts and enable all automatic updates")}
                     type="button"
                   >
                     <RefreshCw className={bulkUpdatesLoading ? "spin" : ""} />
-                    {bulkUpdatesLoading ? "enabling" : canEnableAllUpdates ? "enable all updates" : "updates enabled"}
+                    {bulkUpdatesLoading ? t("enabling") : canEnableAllUpdates ? t("enable all updates") : t("updates enabled")}
                   </button>
                   <span>{visibleInstalledCharts.length}</span>
                 </div>
@@ -1479,23 +1791,23 @@ function App() {
               {selectedInstalled.size > 0 ? (
                 <div className="library-toolbar">
                   <div className="batch-actions">
-                    <span>{selectedInstalled.size} selected</span>
-                    <button onClick={() => void enableSelectedUpdates()} type="button"><RefreshCw /> enable updates</button>
-                    <button onClick={createLocalPack} type="button"><Package /> create pack</button>
-                    <button className="danger-button" onClick={() => void removeSelectedCharts()} type="button"><Trash2 /> trash</button>
-                    <button onClick={() => setSelectedInstalled(new Set())} type="button"><X /> clear</button>
+                    <span>{t("{count} selected", { count: selectedInstalled.size })}</span>
+                    <button onClick={() => void enableSelectedUpdates()} type="button"><RefreshCw /> {t("enable updates")}</button>
+                    <button onClick={createLocalPack} type="button"><Package /> {t("create pack")}</button>
+                    <button className="danger-button" onClick={() => void removeSelectedCharts()} type="button"><Trash2 /> {t("trash")}</button>
+                    <button onClick={() => setSelectedInstalled(new Set())} type="button"><X /> {t("clear")}</button>
                   </div>
                 </div>
               ) : null}
             {libraryLoading && installedCharts.length === 0 ? (
-              <section className="loading-state"><LoaderCircle /><span>scanning CustomSongs</span></section>
+              <section className="loading-state"><LoaderCircle /><span>{t("scanning CustomSongs")}</span></section>
             ) : installedCharts.length === 0 ? (
               <section className="empty-state">
-                <HardDrive /><h2>no charts found</h2><p>Install a chart or refresh after adding one manually.</p>
+                <HardDrive /><h2>{t("No charts found")}</h2><p>{t("Install a chart or refresh after adding one manually.")}</p>
               </section>
             ) : visibleInstalledCharts.length === 0 ? (
               <section className="empty-state compact-empty">
-                <Search /><h2>no matching charts</h2><p>Try another title, artist, charter, or folder name.</p>
+                <Search /><h2>{t("No matching charts")}</h2><p>{t("Try another title, artist, charter, or folder name.")}</p>
               </section>
             ) : (
               <section className="installed-list">
@@ -1511,7 +1823,7 @@ function App() {
                     }}
                   >
                     <button
-                      aria-label={`${selectedInstalled.has(chart.path) ? "Deselect" : "Select"} ${chart.title}`}
+                      aria-label={t(selectedInstalled.has(chart.path) ? "Deselect {title}" : "Select {title}", { title: chart.title })}
                       className="selection-button"
                       onClick={() => toggleInstalledSelection(chart.path)}
                       type="button"
@@ -1524,20 +1836,20 @@ function App() {
                         <h2>{chart.title}</h2>
                       </div>
                       <p>
-                        {[chart.artist, chart.charter ? `charted by ${chart.charter}` : null].filter(Boolean).join(" · ") || chart.folderName}
+                        {[chart.artist, chart.charter ? t("charted by {name}", { name: chart.charter }) : null].filter(Boolean).join(" · ") || chart.folderName}
                       </p>
                       <small>
-                        {formatBytes(chart.sizeBytes)} · {chart.playable ? "chart files found" : "missing chart text or audio"}
-                        {chart.installedAt ? ` · installed ${new Date(chart.installedAt).toLocaleDateString()}` : ""}
+                        {formatBytes(chart.sizeBytes)} · {chart.playable ? t("chart files found") : t("missing chart text or audio")}
+                        {chart.installedAt ? ` · ${t("installed {date}", { date: formatTimestamp(chart.installedAt) })}` : ""}
                       </small>
                       <small className={`identity-status ${!chart.playable ? "identity-problem" : chart.managed ? "identity-managed" : manualMatch ? "identity-match" : "identity-manual"}`}>
                         {!chart.playable
-                          ? "problem: chart text or supported audio is missing"
+                          ? t("problem: chart text or supported audio is missing")
                           : chart.managed
-                            ? "managed: linked by its UNCHARTABLE chart ID"
+                            ? t("managed: linked by its UNCHARTABLE chart ID")
                             : manualMatch
-                              ? "recognized: title, artist, charter, and duration match"
-                              : "manual: no unique safe match was found"}
+                              ? t("recognized: title, artist, charter, and duration match")
+                              : t("manual: no unique safe match was found")}
                       </small>
                       {manualMatch ? (
                         <small className="manual-match">
@@ -1547,25 +1859,25 @@ function App() {
                       ) : null}
                     </div>
                     <div className="installed-actions">
-                      <button aria-label="Open CustomSongs folder" onClick={() => void openTargetDirectory()} title="open folder" type="button">
+                      <button aria-label={t("Open CustomSongs folder")} onClick={() => void openTargetDirectory()} title={t("open folder")} type="button">
                         <FolderOpen />
                       </button>
                       {chart.managed ? (
                         <button
-                          aria-label={`${chart.updatesEnabled ? "Disable" : "Enable"} updates for ${chart.title}`}
+                          aria-label={t(chart.updatesEnabled ? "Disable updates for {title}" : "Enable updates for {title}", { title: chart.title })}
                           className={chart.updatesEnabled ? "updates-icon updates-icon-on" : "updates-icon"}
                           onClick={() => void setChartUpdates(chart, !chart.updatesEnabled)}
-                          title={chart.updatesEnabled ? "automatic updates on" : "automatic updates off"}
+                          title={chart.updatesEnabled ? t("automatic updates on") : t("automatic updates off")}
                           type="button"
                         >
                           <RefreshCw />
                         </button>
                       ) : manualMatch ? (
                         <button
-                          aria-label={`Enable automatic updates for ${chart.title}`}
+                          aria-label={t("Enable automatic updates for {title}", { title: chart.title })}
                           className="adopt-sync-icon"
                           onClick={() => void adoptManualChart(chart, manualMatch)}
-                          title="enable automatic updates"
+                          title={t("enable automatic updates")}
                           type="button"
                         >
                           <RefreshCw />
@@ -1573,10 +1885,10 @@ function App() {
                       ) : null}
                       {chart.managed ? (
                         <button
-                          aria-label={`Move ${chart.title} to trash`}
+                          aria-label={t("Move {title} to trash", { title: chart.title })}
                           className="danger-icon"
                           onClick={() => void removeInstalled(chart)}
-                          title="move to trash"
+                          title={t("move to trash")}
                           type="button"
                         >
                           <Trash2 />
@@ -1590,20 +1902,20 @@ function App() {
             )}
             {visibleInstalledCharts.length > installedVisibleLimit ? (
               <button className="load-more-button" onClick={() => setInstalledVisibleLimit((current) => current + 40)} type="button">
-                show more charts
+                {t("show more charts")}
               </button>
             ) : null}
             </section>
             {localPacks.length > 0 ? (
               <section className="library-section">
-                <div className="section-heading"><div><p className="kicker">your collections</p><h2>local packs</h2></div><span>{localPacks.length}</span></div>
+                <div className="section-heading"><h2>{t("Local packs")}</h2><span>{localPacks.length}</span></div>
                 <div className="local-pack-list">
                   {localPacks.map((pack) => (
                     <article className="local-pack-row" key={pack.id}>
                       <Package />
-                      <div><strong>{pack.name}</strong><small>{pack.chartPaths.length} charts / created {new Date(pack.createdAt).toLocaleDateString()}</small></div>
-                      <button onClick={() => void exportLocalPack(pack)} type="button"><Archive /> export ZIP</button>
-                      <button className="danger-icon" onClick={() => setLocalPacks((current) => current.filter((item) => item.id !== pack.id))} title="delete local pack" type="button"><Trash2 /></button>
+                      <div><strong>{pack.name}</strong><small>{t("{count} charts · created {date}", { count: pack.chartPaths.length, date: formatTimestamp(pack.createdAt) })}</small></div>
+                      <button onClick={() => void exportLocalPack(pack)} type="button"><Archive /> {t("export ZIP")}</button>
+                      <button className="danger-icon" onClick={() => setLocalPacks((current) => current.filter((item) => item.id !== pack.id))} title={t("delete local pack")} type="button"><Trash2 /></button>
                     </article>
                   ))}
                 </div>
@@ -1612,18 +1924,18 @@ function App() {
             {trashItems.length > 0 ? (
               <section className="trash-section">
                 <div className="section-heading">
-                  <div><p className="kicker">recoverable</p><h2>trash</h2></div>
+                  <h2>{t("Trash")}</h2>
                   <div className="section-heading-actions">
                     <span>{trashItems.length}</span>
-                    <button onClick={() => void emptyTrash()} type="button"><Trash2 /> empty trash</button>
+                    <button onClick={() => void emptyTrash()} type="button"><Trash2 /> {t("empty trash")}</button>
                   </div>
                 </div>
                 <div className="trash-list">
                   {trashItems.map((item) => (
                     <article className="trash-row" key={item.trashId}>
                       <Trash2 />
-                      <div><strong>{item.title}</strong><small>{formatBytes(item.sizeBytes)} · deleted {new Date(item.deletedAt).toLocaleString()}</small></div>
-                      <button onClick={() => void restoreTrash(item)} type="button"><RotateCcw /> restore</button>
+                      <div><strong>{item.title}</strong><small>{formatBytes(item.sizeBytes)} · {t("deleted {date}", { date: formatTimestamp(item.deletedAt, true) })}</small></div>
+                      <button onClick={() => void restoreTrash(item)} type="button"><RotateCcw /> {t("restore")}</button>
                     </article>
                   ))}
                 </div>
@@ -1634,26 +1946,94 @@ function App() {
 
         {view === "settings" ? (
           <>
-            <header className="page-header">
-              <div><p className="kicker">application setup</p><h1>settings</h1></div>
+            <header className="page-header settings-header">
+              <div className="page-title"><h1>{t("Settings")}</h1><p>UNCHARTABLE v{appPackage.version}</p></div>
             </header>
             <section className="settings-panel">
               <div className="setting-row">
                 <div className="setting-copy">
-                  {theme === "dark" ? <Moon /> : <Sun />}
+                  <Sparkles />
                   <div>
-                    <h2>appearance</h2>
-                    <p>Choose one visual mode. Your preference stays on this device.</p>
+                    <h2>{t("App updates")}</h2>
+                    <p>
+                      {appUpdate
+                        ? appUpdate.available
+                          ? `${t("Version {version} is ready.", { version: appUpdate.latestVersion })} ${appUpdate.installKind === "manual" ? t("This installation updates through your package manager or the release page.") : t("It downloads, checks its SHA-256 and restarts the app.")}`
+                          : t("You're on the latest version (v{version}).", { version: appUpdate.currentVersion })
+                        : t("Check GitHub for a newer UNCHARTABLE release.")}
+                    </p>
                   </div>
                 </div>
-                <div className="theme-selector" aria-label="Appearance">
+                <div className="app-update-actions">
+                  <button
+                    aria-pressed={checkAppUpdatesOnStart}
+                    className={checkAppUpdatesOnStart ? "switch-control switch-control-on" : "switch-control"}
+                    onClick={() => {
+                      const next = !checkAppUpdatesOnStart;
+                      setCheckAppUpdatesOnStart(next);
+                      localStorage.setItem("unchartable:app-update-check", next ? "on" : "off");
+                    }}
+                    title={t("check for app updates on launch")}
+                    type="button"
+                  >
+                    <span /> {checkAppUpdatesOnStart ? t("on launch") : t("manual")}
+                  </button>
+                  <button disabled={appUpdateChecking || Boolean(appUpdateProgress)} onClick={() => void checkAppUpdate(true)} type="button">
+                    <RefreshCw className={appUpdateChecking ? "spin" : ""} /> {t("check now")}
+                  </button>
+                </div>
+              </div>
+              {appUpdateError ? <div className="inline-status inline-status-error"><CircleAlert /> {appUpdateError}</div> : null}
+              {appUpdateCheckedAt && !appUpdateError && !appUpdateChecking ? (
+                <div className="inline-status"><Check /> {t("Checked at {time}", { time: new Date(appUpdateCheckedAt).toLocaleTimeString(appLocale(), { hour: "2-digit", minute: "2-digit" }) })}</div>
+              ) : null}
+              {appUpdate?.available ? (
+                <article className="release-card">
+                  <header className="release-card-head">
+                    <div>
+                      <h2>{appUpdate.title}</h2>
+                      {appUpdate.publishedAt ? <small className="release-date">{t("Released {date}", { date: formatTimestamp(appUpdate.publishedAt) })}</small> : null}
+                      <div className="release-badges">
+                        <span>v{appUpdate.currentVersion} → v{appUpdate.latestVersion}</span>
+                        {appUpdate.assetName ? <span>{appUpdate.assetName}</span> : null}
+                        {appUpdate.assetSize ? <span>{formatBytes(appUpdate.assetSize)}</span> : null}
+                        {appUpdate.installKind !== "manual" ? <span className="release-badge-verified"><ShieldCheck /> {t("sha-256 verified")}</span> : null}
+                      </div>
+                    </div>
+                    <div className="release-card-actions">
+                      <button className="app-update-primary" disabled={Boolean(appUpdateProgress)} onClick={() => void installAppUpdate()} type="button">
+                        <Download /> {appUpdate.installKind === "manual" ? t("open release page") : appUpdateProgress ? t(appUpdateProgress.stage) : t("update and restart")}
+                      </button>
+                      <button className="secondary-button" onClick={() => void openReleaseLink(appUpdate.releaseUrl)} type="button">
+                        <ExternalLink /> GitHub
+                      </button>
+                    </div>
+                  </header>
+                  {appUpdateProgress ? (
+                    <div className="release-progress" role="progressbar" aria-valuenow={appUpdatePercent ?? undefined}>
+                      <span style={{ width: `${appUpdatePercent ?? 100}%` }} />
+                    </div>
+                  ) : null}
+                  <ReleaseNotes markdown={appUpdate.notes} onLink={(url) => void openReleaseLink(url)} />
+                </article>
+              ) : null}
+              <div className="settings-divider" />
+              <div className="setting-row">
+                <div className="setting-copy">
+                  {theme === "dark" ? <Moon /> : <Sun />}
+                  <div>
+                    <h2>{t("Appearance")}</h2>
+                    <p>{t("Choose one visual mode. Your preference stays on this device.")}</p>
+                  </div>
+                </div>
+                <div className="theme-selector" aria-label={t("Appearance")}>
                   <button
                     aria-pressed={theme === "light"}
                     className={theme === "light" ? "theme-option theme-option-active" : "theme-option"}
                     onClick={() => setTheme("light")}
                     type="button"
                   >
-                    <Sun /> light
+                    <Sun /> {t("light")}
                   </button>
                   <button
                     aria-pressed={theme === "dark"}
@@ -1661,8 +2041,31 @@ function App() {
                     onClick={() => setTheme("dark")}
                     type="button"
                   >
-                    <Moon /> dark
+                    <Moon /> {t("dark")}
                   </button>
+                </div>
+              </div>
+              <div className="settings-divider" />
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <Languages />
+                  <div>
+                    <h2>{t("Language")}</h2>
+                    <p>{t("Choose the language of the app.")}</p>
+                  </div>
+                </div>
+                <div className="theme-selector" aria-label={t("Language")}>
+                  {(["en", "pt"] as const).map((option) => (
+                    <button
+                      aria-pressed={language === option}
+                      className={language === option ? "theme-option theme-option-active" : "theme-option"}
+                      key={option}
+                      onClick={() => changeLanguage(option)}
+                      type="button"
+                    >
+                      {option === "en" ? "English" : "Português"}
+                    </button>
+                  ))}
                 </div>
               </div>
               <div className="settings-divider" />
@@ -1670,8 +2073,8 @@ function App() {
                 <div className="setting-copy">
                   <RefreshCw />
                   <div>
-                    <h2>automatic chart updates</h2>
-                    <p>Replace managed charts when UNCHARTABLE publishes a newer content version. Previous files are kept until the update succeeds.</p>
+                    <h2>{t("Automatic chart updates")}</h2>
+                    <p>{t("Replace managed charts when UNCHARTABLE publishes a newer content version. Previous files are kept until the update succeeds.")}</p>
                   </div>
                 </div>
                 <button
@@ -1684,7 +2087,7 @@ function App() {
                   }}
                   type="button"
                 >
-                  <span /> {automaticUpdates ? "on" : "off"}
+                  <span /> {automaticUpdates ? t("on") : t("off")}
                 </button>
               </div>
               {updateMessage ? <div className="inline-status"><PackageCheck /> {updateMessage}</div> : null}
@@ -1693,43 +2096,43 @@ function App() {
                 <FolderOpen />
                 <div>
                   <h2>UNBEATABLE CustomSongs</h2>
-                  <p>UNCHARTABLE extracts verified chart archives directly into this folder.</p>
+                  <p>{t("UNCHARTABLE extracts verified chart archives directly into this folder.")}</p>
                 </div>
               </div>
               <div className="folder-control">
-                <code>{targetDirectory || "No folder selected"}</code>
-                <button onClick={() => void chooseDirectory()} type="button"><Folder /> choose folder</button>
+                <code>{targetDirectory || t("No folder selected")}</code>
+                <button onClick={() => void chooseDirectory()} type="button"><Folder /> {t("choose folder")}</button>
                 {targetDirectory && isTauri() ? (
                   <button className="secondary-button" onClick={() => void openTargetDirectory()} type="button">
-                    <ExternalLink /> open folder
+                    <ExternalLink /> {t("open folder")}
                   </button>
                 ) : null}
               </div>
               <div className="security-note">
                 <ShieldCheck />
-                <p>Chart ZIPs are downloaded securely, checked for unsafe files, and installed only after verification.</p>
+                <p>{t("Chart ZIPs are downloaded securely, checked for unsafe files, and installed only after verification.")}</p>
               </div>
               <div className="settings-divider" />
               <div className="diagnostic-heading">
                 <div className="setting-copy">
                   <Wrench />
                   <div>
-                    <h2>library diagnostics</h2>
-                    <p>Review chart integrity, library size, trash, and rollback storage.</p>
+                    <h2>{t("Library diagnostics")}</h2>
+                    <p>{t("Review chart integrity, library size, trash, and rollback storage.")}</p>
                   </div>
                 </div>
                 <button disabled={diagnosticLoading || !targetDirectory} onClick={() => void runDiagnostics()} type="button">
-                  <Wrench className={diagnosticLoading ? "spin" : ""} /> run diagnostics
+                  <Wrench className={diagnosticLoading ? "spin" : ""} /> {t("run diagnostics")}
                 </button>
               </div>
               {diagnostic ? (
                 <div className="diagnostic-grid">
-                  <DiagnosticStat label="installed" value={`${diagnostic.totalCharts} charts`} />
-                  <DiagnosticStat label="managed / manual" value={`${diagnostic.managedCharts} / ${diagnostic.manualCharts}`} />
-                  <DiagnosticStat label="problems" value={String(diagnostic.invalidCharts)} warning={diagnostic.invalidCharts > 0} />
-                  <DiagnosticStat label="library size" value={formatBytes(diagnostic.totalSizeBytes)} />
-                  <DiagnosticStat label="trash" value={`${diagnostic.trashCount} · ${formatBytes(diagnostic.trashSizeBytes)}`} />
-                  <DiagnosticStat label="backups" value={`${diagnostic.backupCount} · ${formatBytes(diagnostic.backupSizeBytes)}`} />
+                  <DiagnosticStat label={t("Installed charts")} value={String(diagnostic.totalCharts)} />
+                  <DiagnosticStat label={t("Managed / manual")} value={`${diagnostic.managedCharts} / ${diagnostic.manualCharts}`} />
+                  <DiagnosticStat label={t("Problems")} value={String(diagnostic.invalidCharts)} warning={diagnostic.invalidCharts > 0} />
+                  <DiagnosticStat label={t("Library size")} value={formatBytes(diagnostic.totalSizeBytes)} />
+                  <DiagnosticStat label={t("In trash")} value={`${diagnostic.trashCount} · ${formatBytes(diagnostic.trashSizeBytes)}`} />
+                  <DiagnosticStat label={t("Backups")} value={`${diagnostic.backupCount} · ${formatBytes(diagnostic.backupSizeBytes)}`} />
                 </div>
               ) : null}
               <div className="settings-divider" />
@@ -1737,18 +2140,30 @@ function App() {
                 <div className="setting-copy">
                   <Bug />
                   <div>
-                    <h2>report a bug</h2>
-                    <p>Open a GitHub report with the app version and operating system already included.</p>
+                    <h2>{t("Report a bug")}</h2>
+                    <p>{t("Open a GitHub report with the app version and operating system already included.")}</p>
                   </div>
                 </div>
                 <button
                   onClick={() => void openExternalUrl(buildBugReportUrl(appPackage.version, navigator.userAgent))}
                   type="button"
                 >
-                  <Bug /> report bug
+                  <Bug /> {t("report bug")}
                 </button>
               </div>
-              <p className="app-version">UNCHARTABLE v{appPackage.version}</p>
+              <div className="settings-divider" />
+              <div className="support-row">
+                <div className="setting-copy">
+                  <ExternalLink />
+                  <div>
+                    <h2>{t("Website")}</h2>
+                    <p>{t("Browse charts, packs and your profile on unchartable.site.")}</p>
+                  </div>
+                </div>
+                <button onClick={() => void openExternalUrl(API_ORIGIN)} type="button">
+                  <ExternalLink /> {t("open site")}
+                </button>
+              </div>
             </section>
           </>
         ) : null}
@@ -1769,17 +2184,61 @@ function App() {
 function DiagnosticStat({ label, value, warning = false }: { label: string; value: string; warning?: boolean }) {
   return (
     <div className={warning ? "diagnostic-stat diagnostic-stat-warning" : "diagnostic-stat"}>
-      {warning ? <CircleAlert /> : <Check />}
       <span>{label}</span>
       <strong>{value}</strong>
     </div>
   );
 }
 
+function CoverImage({ chart }: { chart: Pick<Chart, "id" | "updatedAt"> }) {
+  const source = useCoverSrc(chart);
+  if (!source) return <span aria-hidden="true" className="cover-placeholder" />;
+  return <img alt="" decoding="async" loading="lazy" onLoad={markImageLoaded} src={source} />;
+}
+
+function markImageLoaded(event: React.SyntheticEvent<HTMLImageElement>) {
+  event.currentTarget.classList.add("is-loaded");
+}
+
+/** The native window, or null outside the desktop shell (browser preview, tests). */
+function nativeWindow() {
+  try {
+    return isTauri() ? getCurrentWindow() : null;
+  } catch {
+    return null;
+  }
+}
+
+function WindowControls() {
+  const [maximized, setMaximized] = useState(false);
+  const appWindow = useMemo(nativeWindow, []);
+  useEffect(() => {
+    if (!appWindow) return;
+    let unlisten: (() => void) | undefined;
+    void appWindow.isMaximized().then(setMaximized);
+    void appWindow.onResized(() => void appWindow.isMaximized().then(setMaximized)).then((cleanup) => {
+      unlisten = cleanup;
+    });
+    return () => unlisten?.();
+  }, [appWindow]);
+  if (!appWindow) return null;
+  return (
+    <div className="window-controls">
+      <button aria-label={t("Minimize")} onClick={() => void appWindow.minimize()} type="button"><Minus /></button>
+      <button aria-label={maximized ? "Restore" : "Maximize"} onClick={() => void appWindow.toggleMaximize()} type="button">
+        {maximized ? <Copy /> : <Square />}
+      </button>
+      <button aria-label={t("Close")} className="window-close" onClick={() => void appWindow.close()} type="button"><X /></button>
+    </div>
+  );
+}
+
 function NavButton({ active, badge, icon, label, onClick }: { active: boolean; badge?: number; icon: React.ReactNode; label: string; onClick: () => void }) {
   return (
-    <button aria-current={active ? "page" : undefined} aria-label={label} className={active ? "nav-button nav-button-active" : "nav-button"} onClick={onClick} title={label} type="button">
-      {icon}<span>{label}</span>{badge ? <small>{badge}</small> : null}
+    <button aria-current={active ? "page" : undefined} className={active ? "nav-button nav-button-active" : "nav-button"} onClick={onClick} title={label} type="button">
+      {icon}
+      <span>{label}</span>
+      {badge ? <small className="nav-badge">{badge}</small> : null}
     </button>
   );
 }
@@ -1791,7 +2250,7 @@ function InstalledCover({ chart, match }: { chart: InstalledChart; match?: Manua
       ? { id: chart.chartId, updatedAt: chart.updatedAt || chart.chartId }
       : null
   );
-  const coverUrl = coverChart ? buildChartCoverUrl(coverChart) : null;
+  const coverUrl = useCoverSrc(coverChart);
 
   useEffect(() => setImageFailed(false), [coverUrl]);
 
@@ -1836,6 +2295,7 @@ function ChartCard({
   entry,
   installed,
   onInstall,
+  onOpen,
   onPreview,
   previewError,
   previewing
@@ -1844,6 +2304,7 @@ function ChartCard({
   entry?: InstallEntry;
   installed: boolean;
   onInstall: () => void;
+  onOpen: () => void;
   onPreview: () => void;
   previewError: boolean;
   previewing: boolean;
@@ -1853,18 +2314,27 @@ function ChartCard({
   const complete = progress?.stage === "complete" || installed;
   const pending = Boolean(progress && !complete && progress.stage !== "failed");
   return (
-    <article className="chart-card">
-      <div className="cover-wrap">
-        <img alt="" loading="lazy" src={buildChartCoverUrl(chart)} />
-        {chart.rankedStatus === "ranked" ? <span className="ranked-tag">ranked</span> : null}
-      </div>
+    <article className="chart-card" onPointerEnter={() => void fetchChartDetails(chart.id).catch(() => undefined)}>
+      <button aria-label={`Show details for ${chart.title}`} className="cover-wrap" onClick={onOpen} type="button">
+        <CoverImage chart={chart} />
+        {chart.rankedStatus === "ranked" ? <span className="ranked-tag">{t("ranked")}</span> : null}
+      </button>
       <div className="chart-copy">
           <div>
             <div className="chart-title-row">
-              <h2>{chart.title}</h2>
+              <h2><button className="chart-title-button" onClick={onOpen} type="button">{chart.title}</button></h2>
             </div>
           <p className="artist">{chart.artist}</p>
-          <p className="charter">charted by <strong>{chart.submitter?.displayName || chart.charterName}</strong></p>
+          <p className="charter">
+            {t("charted by")}{" "}
+            {chart.submitter?.profileUrl?.startsWith("/") ? (
+              <button className="link-button" onClick={() => void openExternalUrl(`${API_ORIGIN}${chart.submitter?.profileUrl}`)} type="button">
+                <strong>{chart.submitter?.displayName || chart.charterName}</strong>
+              </button>
+            ) : (
+              <strong>{chart.submitter?.displayName || chart.charterName}</strong>
+            )}
+          </p>
         </div>
         <div className="difficulty-row">
           {chart.difficultyLevels.map((level, index) => (
@@ -1875,7 +2345,7 @@ function ChartCard({
         </div>
         <div className="chart-meta">
           <span>{formatDuration(chart.audioDurationSeconds)}</span>
-          <span>{chart.downloadCount} downloads</span>
+          <span>{t("{count} downloads", { count: chart.downloadCount })}</span>
         </div>
         <div className="card-status-slot">
           {entry?.error ? <p className="card-error">{entry.error}</p> : null}
@@ -1883,18 +2353,18 @@ function ChartCard({
         <div className="card-actions">
           <button className={complete ? "install-button install-button-complete" : "install-button"} disabled={pending || complete || !chart.hasDirectDownload} onClick={onInstall} type="button">
             {pending ? <DownloadProgressRing percent={progressPercent} /> : complete ? <Check /> : <Download />}
-            {complete ? "installed" : pending ? `${progressPercent}%` : chart.hasDirectDownload ? "install" : "unavailable"}
+            {complete ? t("installed") : pending ? `${progressPercent}%` : chart.hasDirectDownload ? t("install") : t("unavailable")}
           </button>
           <button
-            aria-label={`${previewing ? "Pause" : "Play"} preview for ${chart.title}`}
+            aria-label={t(previewing ? "Pause preview for {title}" : "Play preview for {title}", { title: chart.title })}
             className={`icon-button preview-button${previewing ? " preview-button-active" : ""}${previewError ? " preview-button-error" : ""}`}
             onClick={onPreview}
-            title={previewError ? "preview unavailable - click to retry" : previewing ? "pause preview" : "play preview"}
+            title={previewError ? t("preview unavailable - click to retry") : previewing ? t("pause preview") : t("play preview")}
             type="button"
           >
             {previewing ? <Pause /> : <Play />}
           </button>
-          <button aria-label={`Open ${chart.title} on unchartable.site`} className="icon-button" onClick={() => void openExternalUrl(buildChartPublicUrl(chart))} title="open on unchartable.site" type="button">
+          <button aria-label={`Open ${chart.title} on unchartable.site`} className="icon-button" onClick={() => void openExternalUrl(buildChartPublicUrl(chart))} title={t("open on unchartable.site")} type="button">
             <ExternalLink />
           </button>
         </div>
@@ -1908,7 +2378,7 @@ function DownloadRow({ entry, onCancel, onRetry }: { entry: InstallEntry; onCanc
   const percent = installProgressPercent(progress);
   return (
     <article className="download-row">
-      <img alt="" src={buildChartCoverUrl(entry.chart)} />
+      <CoverImage chart={entry.chart} />
       <div>
         <h2>{entry.chart.title}</h2>
         <p>{entry.chart.artist}</p>
@@ -1916,19 +2386,19 @@ function DownloadRow({ entry, onCancel, onRetry }: { entry: InstallEntry; onCanc
           {entry.error
             ? entry.error
             : progress.stage === "complete"
-              ? `installed in ${entry.installPath}`
+              ? t("installed in {path}", { path: entry.installPath ?? "" })
               : `${progress.stage} · ${formatBytes(progress.downloadedBytes)}${progress.totalBytes ? ` / ${formatBytes(progress.totalBytes)}` : ""}`}
         </small>
       </div>
       <div className="download-row-actions">
         {entry.error ? (
-          <button aria-label={`Retry ${entry.chart.title}`} onClick={onRetry} title="retry" type="button"><RefreshCw /></button>
+          <button aria-label={`Retry ${entry.chart.title}`} onClick={onRetry} title={t("retry")} type="button"><RefreshCw /></button>
         ) : progress.stage === "complete" ? (
           <Check className="complete-icon" />
         ) : (
           <>
             <DownloadProgressRing percent={percent} />
-            <button aria-label={`Cancel ${entry.chart.title}`} onClick={onCancel} title="cancel" type="button"><X /></button>
+            <button aria-label={`Cancel ${entry.chart.title}`} onClick={onCancel} title={t("cancel")} type="button"><X /></button>
           </>
         )}
       </div>

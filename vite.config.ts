@@ -28,5 +28,12 @@ export default defineConfig(async () => ({
       // 3. tell Vite to ignore watching `src-tauri`
       ignored: ["**/src-tauri/**"],
     },
+    proxy: {
+      "/api": {
+        target: "https://unchartable.site",
+        changeOrigin: true,
+        secure: true,
+      },
+    },
   },
 }));

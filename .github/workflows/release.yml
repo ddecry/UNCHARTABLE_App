@@ -55,13 +55,13 @@ jobs:
       - name: Test native app
         run: cargo test --manifest-path src-tauri/Cargo.toml
       - name: Build Linux bundles
-        run: npm run tauri -- build --bundles appimage,deb
+        run: npm run tauri -- build --bundles appimage,deb,rpm
       - name: Package Linux release
         run: |
           mkdir -p output/release
-          find src-tauri/target/release/bundle -type f \( -name '*.AppImage' -o -name '*.deb' \) -exec cp {} output/release/ \;
+          find src-tauri/target/release/bundle -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \) -exec cp {} output/release/ \;
           cd output/release
-          sha256sum *.AppImage *.deb > UNCHARTABLE-linux.sha256
+          sha256sum *.AppImage *.deb *.rpm > UNCHARTABLE-linux.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: linux-bundles
@@ -74,6 +74,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           pattern: '*-portable'
@@ -89,31 +92,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
-          cat > release-notes.md <<'EOF'
-          ## What's new
-
-          - Run UNCHARTABLE on Windows or Linux.
-          - Find UNBEATABLE in the standard Steam, Flatpak Steam, or an additional Steam library on Linux.
-          - Report app bugs from settings with the version and operating system already included.
-          - Import one or more ZIP, 7Z, or RAR charts from the file picker or by dragging them into the app.
-          - Review every selected archive before installing it into CustomSongs.
-          - Browse chart packs and install their charts through a guided selection.
-          - Search the installed library by title, artist, charter, or folder.
-          - Recognize compatible charts that were installed manually and link them to UNCHARTABLE.
-          - Enable automatic updates for every recognized chart with one action.
-          - Keep downloads in a persistent queue with progress, retry, and cancellation controls.
-          - Restore deleted charts from trash and empty the trash when it is no longer needed.
-          - Roll back chart updates using automatically retained backups.
-          - Keep UNCHARTABLE available from the system tray with low background activity.
-
-          ## Import safety
-
-          Imported archives are validated before extraction. UNCHARTABLE rejects unsafe paths, executable payloads, nested archives, incomplete charts, and archives larger than 250 MB.
-
-          ## Verification
-
-          This release includes SHA-256 checksums for its downloadable builds.
-          EOF
+          bash scripts/build-release-notes.sh "${{ github.ref_name }}" release "${{ github.repository }}" > release-notes.md
 
           gh release create "${{ github.ref_name }}" \
             --title "UNCHARTABLE ${{ github.ref_name }}" \

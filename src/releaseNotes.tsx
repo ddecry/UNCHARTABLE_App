@@ -2,27 +2,26 @@ import type { ReactNode } from "react";
 
 /**
  * Renders the GitHub release body (a small Markdown subset: headings, bullet
- * lists, tables, paragraphs, **bold**, `code` and [links](url)) as React
- * elements. No HTML from the release is ever injected into the page.
+ * lists, paragraphs, **bold**, `code` and [links](url)) as React elements.
+ * Images, tables and the download section only make sense on GitHub, so they
+ * are left out. No HTML from the release is ever injected into the page.
  */
 
 type Block =
   | { kind: "heading"; level: number; text: string }
   | { kind: "list"; items: string[] }
-  | { kind: "table"; header: string[]; rows: string[][] }
   | { kind: "paragraph"; text: string };
 
 export function parseReleaseNotes(markdown: string): Block[] {
   const blocks: Block[] = [];
   const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
   let index = 0;
-  const splitRow = (line: string) =>
-    line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
 
   while (index < lines.length) {
     const line = lines[index];
     const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("<!--")) {
+    if (/^#{1,2}\s+(Downloads?|Contributors)\b/i.test(trimmed)) break;
+    if (!trimmed || /^(<!--|!\[|\|)/.test(trimmed)) {
       index += 1;
       continue;
     }
@@ -30,17 +29,6 @@ export function parseReleaseNotes(markdown: string): Block[] {
     if (heading) {
       blocks.push({ kind: "heading", level: heading[1].length, text: heading[2] });
       index += 1;
-      continue;
-    }
-    if (trimmed.startsWith("|") && /^\s*\|?\s*:?-{2,}/.test(lines[index + 1] ?? "")) {
-      const header = splitRow(trimmed);
-      const rows: string[][] = [];
-      index += 2;
-      while (index < lines.length && lines[index].trim().startsWith("|")) {
-        rows.push(splitRow(lines[index]));
-        index += 1;
-      }
-      blocks.push({ kind: "table", header, rows });
       continue;
     }
     if (/^[-*]\s+/.test(trimmed)) {
@@ -112,24 +100,6 @@ export function ReleaseNotes({ markdown, onLink }: { markdown: string; onLink: (
             <ul key={index}>
               {block.items.map((item, itemIndex) => <li key={itemIndex}>{renderInline(item, onLink)}</li>)}
             </ul>
-          );
-        }
-        if (block.kind === "table") {
-          return (
-            <div className="release-table" key={index}>
-              <table>
-                <thead>
-                  <tr>{block.header.map((cell, cellIndex) => <th key={cellIndex}>{renderInline(cell, onLink)}</th>)}</tr>
-                </thead>
-                <tbody>
-                  {block.rows.map((row, rowIndex) => (
-                    <tr key={rowIndex}>
-                      {row.map((cell, cellIndex) => <td key={cellIndex}>{renderInline(cell, onLink)}</td>)}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
           );
         }
         return <p key={index}>{renderInline(block.text, onLink)}</p>;

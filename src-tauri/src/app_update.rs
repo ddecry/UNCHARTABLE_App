@@ -369,7 +369,9 @@ pub fn open_release_page(app: AppHandle, url: String) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{expected_hash, is_newer, is_trusted_download, parse_version};
+    use super::{
+        GithubAsset, expected_hash, is_newer, is_trusted_download, parse_version, select_asset,
+    };
 
     #[test]
     fn compares_release_versions() {
@@ -379,6 +381,19 @@ mod tests {
         assert!(is_newer("v0.10.0", "0.9.9"));
         assert!(!is_newer("v0.2.0", "0.2.0"));
         assert!(!is_newer("garbage", "0.2.0"));
+    }
+
+    #[test]
+    fn finds_the_windows_executable_with_or_without_a_version() {
+        for name in ["UNCHARTABLE.exe", "UNCHARTABLE-v1.0.0.exe"] {
+            let assets = [format!("{name}.sha256"), name.to_string()].map(|name| GithubAsset {
+                name,
+                size: 1,
+                browser_download_url: String::new(),
+            });
+            let found = select_asset(&assets, "portable").expect("windows asset");
+            assert_eq!(found.name, name);
+        }
     }
 
     #[test]

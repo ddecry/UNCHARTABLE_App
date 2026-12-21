@@ -1,6 +1,6 @@
 [package]
 name = "unchartable-app"
-version = "1.0.0"
+version = "1.1.0"
 description = "Install community charts from UNCHARTABLE into UNBEATABLE."
 authors = ["UNCHARTABLE contributors"]
 edition = "2024"

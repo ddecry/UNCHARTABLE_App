@@ -24,4 +24,4 @@ Include:
 
 ## Supported versions
 
-Until version 1.0, only the newest published alpha is eligible for security fixes.
+Only the newest published release receives security fixes.

@@ -187,6 +187,12 @@ async function openExternalUrl(url: string) {
   window.open(url, "_blank", "noopener,noreferrer");
 }
 
+const KEEP_BACKUPS_KEY = "unchartable:keep-backups";
+
+function keepsBackups() {
+  return localStorage.getItem(KEEP_BACKUPS_KEY) !== "off";
+}
+
 type SortField = "date" | "downloads" | "likes" | "views";
 
 function sortCharts(charts: Chart[], field: SortField, descending: boolean) {
@@ -312,6 +318,7 @@ function App() {
   const [installedCharts, setInstalledCharts] = useState<InstalledChart[]>([]);
   const [installedQuery, setInstalledQuery] = useState("");
   const [manualMatches, setManualMatches] = useState<ManualChartMatch[]>([]);
+  const [keepBackups, setKeepBackups] = useState(keepsBackups);
   const [detailsChart, setDetailsChart] = useState<Chart | null>(null);
   const [appUpdateCheckedAt, setAppUpdateCheckedAt] = useState<number | null>(null);
   const mainRef = useRef<HTMLElement>(null);
@@ -832,12 +839,15 @@ function App() {
     setInstalling((current) => ({ ...current, [chart.id]: { chart, progress: initialProgress } }));
     try {
       const result = await invoke<InstallResult>("install_chart", {
-        artist: chart.artist,
-        chartId: chart.id,
-        charter: chart.charterName,
-        targetDirectory,
-        title: chart.title,
-        updatedAt: chartContentVersion(chart)
+        request: {
+          artist: chart.artist,
+          chartId: chart.id,
+          charter: chart.charterName,
+          keepBackup: keepsBackups(),
+          targetDirectory,
+          title: chart.title,
+          updatedAt: chartContentVersion(chart)
+        }
       });
       setInstalling((current) => ({
         ...current,
@@ -1995,9 +2005,7 @@ function App() {
                       {appUpdate.publishedAt ? <small className="release-date">{t("Released {date}", { date: formatTimestamp(appUpdate.publishedAt) })}</small> : null}
                       <div className="release-badges">
                         <span>v{appUpdate.currentVersion} → v{appUpdate.latestVersion}</span>
-                        {appUpdate.assetName ? <span>{appUpdate.assetName}</span> : null}
                         {appUpdate.assetSize ? <span>{formatBytes(appUpdate.assetSize)}</span> : null}
-                        {appUpdate.installKind !== "manual" ? <span className="release-badge-verified"><ShieldCheck /> {t("sha-256 verified")}</span> : null}
                       </div>
                     </div>
                     <div className="release-card-actions">
@@ -2074,7 +2082,7 @@ function App() {
                   <RefreshCw />
                   <div>
                     <h2>{t("Automatic chart updates")}</h2>
-                    <p>{t("Replace managed charts when UNCHARTABLE publishes a newer content version. Previous files are kept until the update succeeds.")}</p>
+                    <p>{t("Replace managed charts when UNCHARTABLE publishes a newer version.")}</p>
                   </div>
                 </div>
                 <button
@@ -2088,6 +2096,31 @@ function App() {
                   type="button"
                 >
                   <span /> {automaticUpdates ? t("on") : t("off")}
+                </button>
+              </div>
+              <div className="settings-divider" />
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <History />
+                  <div>
+                    <h2>{t("Back up replaced charts")}</h2>
+                    <p>{keepBackups
+                      ? t("The old version is kept when a chart is updated or replaced. Restore it from Library.")
+                      : t("The old version is deleted when a chart is updated or replaced, including your own edits.")}</p>
+                  </div>
+                </div>
+                <button
+                  aria-label={t("Back up replaced charts")}
+                  aria-pressed={keepBackups}
+                  className={keepBackups ? "switch-control switch-control-on" : "switch-control"}
+                  onClick={() => {
+                    const next = !keepBackups;
+                    setKeepBackups(next);
+                    localStorage.setItem(KEEP_BACKUPS_KEY, next ? "on" : "off");
+                  }}
+                  type="button"
+                >
+                  <span /> {keepBackups ? t("on") : t("off")}
                 </button>
               </div>
               {updateMessage ? <div className="inline-status"><PackageCheck /> {updateMessage}</div> : null}
@@ -2225,7 +2258,7 @@ function WindowControls() {
   return (
     <div className="window-controls">
       <button aria-label={t("Minimize")} onClick={() => void appWindow.minimize()} type="button"><Minus /></button>
-      <button aria-label={maximized ? "Restore" : "Maximize"} onClick={() => void appWindow.toggleMaximize()} type="button">
+      <button aria-label={maximized ? t("Restore window") : t("Maximize")} onClick={() => void appWindow.toggleMaximize()} type="button">
         {maximized ? <Copy /> : <Square />}
       </button>
       <button aria-label={t("Close")} className="window-close" onClick={() => void appWindow.close()} type="button"><X /></button>

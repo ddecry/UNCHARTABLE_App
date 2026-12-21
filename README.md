@@ -37,14 +37,37 @@ instructions.
 
 ## Privacy
 
-UNCHARTABLE does not require an account and does not include analytics,
-advertising, or telemetry. It connects to `https://unchartable.site` to load the
-chart catalog, artwork, previews, metadata, and chart archives. It opens Steam
-only when the player explicitly asks it to launch UNBEATABLE.
+UNCHARTABLE does not require an account and does not include analytics or
+advertising. It connects to:
+
+- `https://unchartable.site` to load the chart catalog, artwork, previews,
+  metadata, and chart archives. Each chart download sends a random installation
+  ID, created on first use. It contains no personal information.
+- `https://api.github.com` and `https://github.com` to check for and download app
+  updates. The check on launch can be turned off in Settings.
+
+It opens Steam only when the player explicitly asks it to launch UNBEATABLE.
 
 The selected game directory, theme, update preference, and chart-management
 metadata are stored locally on the player's computer. UNCHARTABLE does not upload
 the contents of the player's `CustomSongs` directory.
+
+## Code signing policy
+
+Windows builds are not code-signed yet, so SmartScreen may show a warning.
+Compare the download with the SHA-256 checksum published in the same release.
+
+- Releases are built by [GitHub Actions](.github/workflows/release.yml) from the
+  source code in this repository.
+- Committer, reviewer and release approver: [@ddecry](https://github.com/ddecry).
+- Privacy policy: see [Privacy](#privacy).
+
+## Uninstall
+
+On Windows, delete `UNCHARTABLE.exe`. App data, including
+chart backups and the chart trash, is in `%LOCALAPPDATA%\UNCHARTABLE`,
+`%LOCALAPPDATA%\site.unchartable.desktop` and `%APPDATA%\site.unchartable.desktop`. On Linux, delete the AppImage or remove
+the package with your package manager. Installed charts stay in `CustomSongs`.
 
 ## Project
 

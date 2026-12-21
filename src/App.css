@@ -1788,11 +1788,6 @@ main > * + * {
   height: 12px;
 }
 
-.release-badge-verified {
-  border-color: var(--ok) !important;
-  color: var(--ok) !important;
-}
-
 .release-progress {
   height: 4px;
   overflow: hidden;
@@ -1865,37 +1860,6 @@ main > * + * {
   cursor: pointer;
   text-decoration: underline;
   text-underline-offset: 2px;
-}
-
-.release-table {
-  overflow-x: auto;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-}
-
-.release-table table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12px;
-}
-
-.release-table th {
-  background: var(--bg-sunken);
-  color: var(--text-faint);
-  font-size: 11px;
-  font-weight: 600;
-  text-align: left;
-}
-
-.release-table th,
-.release-table td {
-  border-bottom: 1px solid var(--border);
-  padding: 8px 12px;
-  vertical-align: top;
-}
-
-.release-table tr:last-child td {
-  border-bottom: 0;
 }
 
 .release-empty {
@@ -2254,7 +2218,7 @@ main > * + * {
 
 /* ---------- what's new ---------- */
 .whats-new {
-  width: min(560px, 100%);
+  width: min(420px, 100%);
   max-height: 100%;
   overflow-y: auto;
   border: 1px solid var(--border);
@@ -2286,48 +2250,11 @@ main > * + * {
 
 .whats-new-list {
   display: grid;
-  gap: 16px;
-  margin: 20px 0 0;
-  padding: 0;
-  list-style: none;
-}
-
-.whats-new-list li {
-  display: grid;
-  grid-template-columns: 36px minmax(0, 1fr);
-  gap: 12px;
-  animation: rise 0.3s ease-out both;
-}
-
-.whats-new-list li:nth-child(2) { animation-delay: 40ms; }
-.whats-new-list li:nth-child(3) { animation-delay: 80ms; }
-.whats-new-list li:nth-child(4) { animation-delay: 120ms; }
-.whats-new-list li:nth-child(5) { animation-delay: 160ms; }
-.whats-new-list li:nth-child(6) { animation-delay: 200ms; }
-
-.whats-new-icon {
-  display: grid;
-  place-items: center;
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-
-.whats-new-icon svg {
-  width: 18px;
-  height: 18px;
-}
-
-.whats-new-list strong {
-  font-size: 14px;
-}
-
-.whats-new-list p {
-  margin-top: 2px;
+  gap: 8px;
+  margin: 16px 0 0;
+  padding-left: 18px;
   color: var(--text-muted);
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.5;
 }
 

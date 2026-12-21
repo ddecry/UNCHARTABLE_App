@@ -1288,6 +1288,7 @@ fn finalize_install(
     staging_path: &Path,
     destination: &Path,
     metadata: &InstallMetadata,
+    keep_backup: bool,
 ) -> Result<(), String> {
     let metadata_body = serde_json::to_vec_pretty(metadata)
         .map_err(|error| format!("could not create install metadata: {error}"))?;
@@ -1314,6 +1315,13 @@ fn finalize_install(
     }
     if staging_path.exists() {
         let _ = fs::remove_dir_all(staging_path);
+    }
+    if backup.exists() && !keep_backup {
+        // The new version is already in place, so the old one can go.
+        if let Err(error) = fs::remove_dir_all(&backup) {
+            eprintln!("chart installed, but its old version could not be removed: {error}");
+        }
+        return Ok(());
     }
     if backup.exists() {
         let target = destination
@@ -2600,17 +2608,34 @@ fn get_or_create_installation_id(app: &AppHandle) -> Result<String, String> {
     Ok(installation_id)
 }
 
-#[tauri::command]
-async fn install_chart(
-    app: AppHandle,
-    runtime: State<'_, InstallRuntime>,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallRequest {
     chart_id: String,
     title: String,
     artist: String,
     charter: String,
     updated_at: String,
     target_directory: String,
+    /// Whether the version being replaced is kept so it can be restored later.
+    keep_backup: bool,
+}
+
+#[tauri::command]
+async fn install_chart(
+    app: AppHandle,
+    runtime: State<'_, InstallRuntime>,
+    request: InstallRequest,
 ) -> Result<InstallResult, String> {
+    let InstallRequest {
+        chart_id,
+        title,
+        artist,
+        charter,
+        updated_at,
+        target_directory,
+        keep_backup,
+    } = request;
     validate_chart_id(&chart_id)?;
     runtime
         .cancelled
@@ -2815,7 +2840,13 @@ async fn install_chart(
         installed_at: Some(chrono::Utc::now().to_rfc3339()),
         updates_enabled: true,
     };
-    if let Err(error) = finalize_install(&source_path, &staging_path, &destination, &metadata) {
+    if let Err(error) = finalize_install(
+        &source_path,
+        &staging_path,
+        &destination,
+        &metadata,
+        keep_backup,
+    ) {
         let _ = fs::remove_dir_all(&staging_path);
         return Err(error);
     }
@@ -2846,6 +2877,138 @@ async fn install_chart(
         install_path: destination.to_string_lossy().to_string(),
         archive_sha256,
     })
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    #[cfg(target_os = "linux")]
+    {
+        linux::prefer_system_wayland_client();
+        linux::configure_webview();
+    }
+    app_update::cleanup_previous_update();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .manage(InstallRuntime::default())
+        .manage(std::sync::Arc::new(covers::CoverCache::default()))
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            std::thread::spawn(move || covers::prune_old_covers(&handle));
+            if let Some(window) = app.get_webview_window("main") {
+                window_frame::style_system_border(&window);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                app.deep_link().register_all()?;
+            }
+            // .deb/.rpm register unchartable:// through their desktop file; an
+            // AppImage has none, so register it for the current user at runtime.
+            #[cfg(target_os = "linux")]
+            if linux::running_as_appimage() {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                if let Err(error) = app.deep_link().register_all() {
+                    eprintln!("could not register unchartable:// links: {error}");
+                }
+            }
+
+            let show = MenuItem::with_id(app, "show", "Open UNCHARTABLE", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &quit])?;
+            TrayIconBuilder::new()
+                .icon(
+                    app.default_window_icon()
+                        .cloned()
+                        .ok_or("missing app icon")?,
+                )
+                .tooltip("UNCHARTABLE")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.unminimize();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                        && let Some(window) = tray.app_handle().get_webview_window("main")
+                    {
+                        let _ = window.show();
+                        let _ = window.unminimize();
+                        let _ = window.set_focus();
+                    }
+                })
+                .build(app)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the window quits the app. Hiding to the tray left people with a
+            // process they could not find (the icon sits in the overflow area on
+            // Windows and is missing on many Linux desktops).
+            if let WindowEvent::CloseRequested { .. } = event {
+                window.app_handle().exit(0);
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            adopt_manual_chart,
+            app_update::check_app_update,
+            app_update::install_app_update,
+            app_update::open_release_page,
+            covers::chart_cover,
+            cancel_install,
+            check_installed_updates,
+            fetch_charts,
+            find_manual_chart_matches,
+            find_duplicate_charts,
+            trash_chart_folder,
+            get_app_state,
+            empty_chart_trash,
+            delete_chart_backup,
+            diagnose_library,
+            export_local_pack,
+            fetch_chart,
+            fetch_pack,
+            install_chart,
+            import_chart_archive,
+            inspect_chart_archive,
+            fetch_packs,
+            launch_unbeatable,
+            list_chart_backups,
+            list_installed_charts,
+            list_operation_history,
+            list_trashed_charts,
+            open_custom_songs_folder,
+            open_external_url,
+            repair_library,
+            restore_trashed_chart,
+            restore_chart_backup,
+            set_all_chart_updates,
+            set_chart_updates,
+            trash_installed_chart,
+            validate_custom_songs_path
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running UNCHARTABLE");
 }
 
 #[cfg(test)]
@@ -3574,7 +3737,8 @@ mod tests {
             updates_enabled: true,
         };
 
-        finalize_install(&source, &staging, &destination, &metadata).expect("replace installation");
+        finalize_install(&source, &staging, &destination, &metadata, true)
+            .expect("replace installation");
 
         assert!(!destination.join("old.txt").exists());
         assert_eq!(
@@ -3602,6 +3766,44 @@ mod tests {
         .expect("restore previous version");
         assert!(destination.join("old.txt").is_file());
         assert!(!destination.join("chart.txt").exists());
+    }
+
+    #[test]
+    fn replaces_a_chart_without_keeping_a_backup() {
+        let temporary = tempdir().expect("temporary directory");
+        let destination = temporary.path().join("Installed Song");
+        let staging = temporary.path().join(".unchartable-test");
+        let source = staging.join("Updated Song");
+        std::fs::create_dir_all(&destination).expect("old install");
+        std::fs::create_dir_all(&source).expect("updated install");
+        std::fs::write(destination.join("old.txt"), b"old").expect("old file");
+        std::fs::write(source.join("chart.txt"), b"new").expect("new chart");
+        let metadata = InstallMetadata {
+            chart_id: "503c0c85-d4b6-4366-b18b-bbcc6fb44f63".to_string(),
+            title: "Updated Song".to_string(),
+            artist: "Artist".to_string(),
+            charter: "Charter".to_string(),
+            archive_sha256: "new-hash".to_string(),
+            source: "https://unchartable.site".to_string(),
+            updated_at: None,
+            installed_at: None,
+            updates_enabled: true,
+        };
+
+        finalize_install(&source, &staging, &destination, &metadata, false)
+            .expect("replace installation");
+
+        assert!(destination.join("chart.txt").is_file());
+        assert!(!destination.join("old.txt").exists());
+        let left: Vec<_> = std::fs::read_dir(temporary.path())
+            .expect("list folder")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(left, ["Installed Song"], "nothing else is left behind");
+        let backups = list_chart_backups(temporary.path().to_string_lossy().to_string())
+            .expect("list saved versions");
+        assert!(backups.is_empty());
     }
 
     #[test]
@@ -3770,136 +3972,4 @@ mod tests {
             "the installed chart should contain extracted files only"
         );
     }
-}
-
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
-    #[cfg(target_os = "linux")]
-    {
-        linux::prefer_system_wayland_client();
-        linux::configure_webview();
-    }
-    app_update::cleanup_previous_update();
-
-    tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
-        .manage(InstallRuntime::default())
-        .manage(std::sync::Arc::new(covers::CoverCache::default()))
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
-        }))
-        .plugin(tauri_plugin_deep_link::init())
-        .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
-            let handle = app.handle().clone();
-            std::thread::spawn(move || covers::prune_old_covers(&handle));
-            if let Some(window) = app.get_webview_window("main") {
-                window_frame::style_system_border(&window);
-            }
-            #[cfg(target_os = "windows")]
-            {
-                use tauri_plugin_deep_link::DeepLinkExt;
-                app.deep_link().register_all()?;
-            }
-            // .deb/.rpm register unchartable:// through their desktop file; an
-            // AppImage has none, so register it for the current user at runtime.
-            #[cfg(target_os = "linux")]
-            if linux::running_as_appimage() {
-                use tauri_plugin_deep_link::DeepLinkExt;
-                if let Err(error) = app.deep_link().register_all() {
-                    eprintln!("could not register unchartable:// links: {error}");
-                }
-            }
-
-            let show = MenuItem::with_id(app, "show", "Open UNCHARTABLE", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &quit])?;
-            TrayIconBuilder::new()
-                .icon(
-                    app.default_window_icon()
-                        .cloned()
-                        .ok_or("missing app icon")?,
-                )
-                .tooltip("UNCHARTABLE")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.unminimize();
-                            let _ = window.set_focus();
-                        }
-                    }
-                    "quit" => app.exit(0),
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                        && let Some(window) = tray.app_handle().get_webview_window("main")
-                    {
-                        let _ = window.show();
-                        let _ = window.unminimize();
-                        let _ = window.set_focus();
-                    }
-                })
-                .build(app)?;
-            Ok(())
-        })
-        .on_window_event(|window, event| {
-            // Closing the window quits the app. Hiding to the tray left people with a
-            // process they could not find (the icon sits in the overflow area on
-            // Windows and is missing on many Linux desktops).
-            if let WindowEvent::CloseRequested { .. } = event {
-                window.app_handle().exit(0);
-            }
-        })
-        .invoke_handler(tauri::generate_handler![
-            adopt_manual_chart,
-            app_update::check_app_update,
-            app_update::install_app_update,
-            app_update::open_release_page,
-            covers::chart_cover,
-            cancel_install,
-            check_installed_updates,
-            fetch_charts,
-            find_manual_chart_matches,
-            find_duplicate_charts,
-            trash_chart_folder,
-            get_app_state,
-            empty_chart_trash,
-            delete_chart_backup,
-            diagnose_library,
-            export_local_pack,
-            fetch_chart,
-            fetch_pack,
-            install_chart,
-            import_chart_archive,
-            inspect_chart_archive,
-            fetch_packs,
-            launch_unbeatable,
-            list_chart_backups,
-            list_installed_charts,
-            list_operation_history,
-            list_trashed_charts,
-            open_custom_songs_folder,
-            open_external_url,
-            repair_library,
-            restore_trashed_chart,
-            restore_chart_backup,
-            set_all_chart_updates,
-            set_chart_updates,
-            trash_installed_chart,
-            validate_custom_songs_path
-        ])
-        .run(tauri::generate_context!())
-        .expect("error while running UNCHARTABLE");
 }
